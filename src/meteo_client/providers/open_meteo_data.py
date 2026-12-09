@@ -138,6 +138,7 @@ class OpenMeteoProvider(MeteoProvider):
 
                 station_info = StationInfo(
                     id = station_id,
+                    provider = self.name,
                     x = station_props.get('LONG'),
                     y = station_props.get('LAT'),
                     elevation = station_props.get('ALT'),
@@ -325,7 +326,7 @@ class OpenMeteoProvider(MeteoProvider):
             for issue in result.issues
         ]
         return MeteoResponse(
-            provider = 'OpenMeteoData',
+            provider = self.name,
             request = request,
             data = prepared_data,
             issues = issues,
