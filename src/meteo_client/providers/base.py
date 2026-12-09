@@ -70,8 +70,7 @@ class MeteoProvider(ABC):
         station_ids: list[str],
         start: datetime, 
         end: datetime, 
-        timezone: ZoneInfo, 
-        params: list[str] | None = None
+        sensors: list[str] | None = None
         ) -> MeteoResponse:
         """
         Public facing method to request data
@@ -81,7 +80,6 @@ class MeteoProvider(ABC):
             station_ids = station_ids,
             start = start,
             end = end,
-            timezone = timezone,
-            params = params
+            sensors = sensors
         )
         return self._get_data(meteo_request)
