@@ -362,32 +362,3 @@ class OpenMeteoProvider(MeteoProvider):
         ).dt.tz_convert(target_timezone)
 
         return raw_data.sort_values(["datetime", "station_id"]).reset_index(drop=True)
-
-
-if __name__ == '__main__':
-    
-    import logging
-
-    logging.basicConfig(level = logging.DEBUG, force = True)
-
-    async def run_test():
-        start = datetime.datetime(2026, 1, 14)
-        end = datetime.datetime(2026, 10, 21)
-
-        pr_handler = ProvinceAPI()
-        async with pr_handler as meteo_handler:
-
-            st_info = await meteo_handler.get_station_info("86900MS")
-            print(st_info)
-
-            data = await meteo_handler.get_data(
-                target_timezone=ZoneInfo("Europe/Rome"),
-                station_id = '86900MS',
-                sensor_codes = ["LT", 'N', 'LF'],
-                start = start,
-                end = end,
-            )
-        print(data)
-        return data
-
-    data = asyncio.run(run_test())
