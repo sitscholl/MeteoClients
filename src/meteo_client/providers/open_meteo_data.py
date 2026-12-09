@@ -1,7 +1,6 @@
 import asyncio
 import datetime
 import logging
-from dataclasses import dataclass
 from itertools import product
 from zoneinfo import ZoneInfo
 
@@ -11,6 +10,7 @@ import pandas as pd
 from ..models import MeteoRequest, MeteoResponse, RequestIssue, StationInfo
 from ..utils import split_dates
 from .base import MeteoProvider
+from .types import ChunkResult
 
 logger = logging.getLogger(__name__)
 
@@ -31,11 +31,6 @@ _REQUEST_FREQ = "5min"
 # W = Wasserstand in cm
 # Q = Durchfluss in m³/s
 
-@dataclass
-class _ChunkResult:
-    data: pd.DataFrame | None
-    issues: list[RequestIssue]
-
 class OpenMeteoProvider(MeteoProvider):
 
     base_url = "https://geoservices.buergernetz.bz.it/services/meteo/v1"
@@ -49,9 +44,7 @@ class OpenMeteoProvider(MeteoProvider):
             timeout: int = 20, 
             max_concurrent_requests: int = 5,
             sleep_time: int = 1,
-            **kwargs
         ):
-        super().__init__()
 
         self.chunk_size_days = chunk_size_days
         self.timeout = timeout
@@ -164,14 +157,14 @@ class OpenMeteoProvider(MeteoProvider):
 
     async def get_sensors(self):
         if self.station_info is not None:
-            return{sensor for station in self.station_info.values() for sensor in station.sensors}
+            return {sensor for station in self.station_info.values() for sensor in station.sensors}
         else:
             info = await self.get_station_info()
             return {sensor for station in info.values() for sensor in station.sensors}
         
     async def _create_request_task(
         self, station_id: str, date_range: tuple[datetime.datetime, datetime.datetime], sensor: str
-        ) -> _ChunkResult:
+        ) -> ChunkResult:
 
         if self._client is None:
             raise ValueError("Initialize client before requesting data")
@@ -179,7 +172,7 @@ class OpenMeteoProvider(MeteoProvider):
         query_start, query_end = date_range
 
         def issue_result(severity, code, message, status_code=None):
-            return _ChunkResult(
+            return ChunkResult(
                 data=None, 
                 issues=[
                     RequestIssue(
@@ -240,7 +233,7 @@ class OpenMeteoProvider(MeteoProvider):
             response_data['sensor'] = sensor
             response_data['station_id'] = station_id
 
-            return _ChunkResult(data=response_data, issues=[])
+            return ChunkResult(data=response_data, issues=[])
         except httpx.TimeoutException as exc:
             return issue_result("error", "timeout", str(exc))
         except httpx.HTTPStatusError as exc:
