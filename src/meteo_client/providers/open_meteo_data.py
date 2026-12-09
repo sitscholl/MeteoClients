@@ -168,14 +168,30 @@ class OpenMeteoProvider(MeteoProvider):
             return {i.sensors for i in info}
         
     async def _create_request_task(
-        self, station_id: str, date_range: tuple[datetime, datetime], sensor: str
-        ):
+        self, station_id: str, date_range: tuple[datetime.datetime, datetime.datetime], sensor: str
+        ) -> _ChunkResult:
 
         if self._client is None:
             raise ValueError("Initialize client before requesting data")
-        
+
+        query_start, query_end = date_range
+
+        def issue_result(severity, code, message, status_code=None):
+            return _ChunkResult(
+                data=None, 
+                issues=[
+                    RequestIssue(
+                        severity=severity,
+                        code=code,
+                        message=message,
+                        station_id=station_id,
+                        sensor=sensor,
+                        start=query_start,
+                        end=query_end,
+                        status_code=status_code,
+            )])
+
         try:
-            query_start, query_end = date_range
             data_params = {
                 "station_code": station_id,
                 "sensor_code": sensor,
@@ -188,16 +204,37 @@ class OpenMeteoProvider(MeteoProvider):
                 )
             response.raise_for_status()
 
-            response_data = pd.DataFrame(response.json())
+            try:
+                payload = response.json()
+            except ValueError as exc:
+                return issue_result("error", "invalid_payload", str(exc))
+
+            if not isinstance(payload, list) or any(
+                not isinstance(row, dict) or not {"DATE", "VALUE"} <= row.keys()
+                for row in payload
+            ):
+                return issue_result(
+                    "error", "invalid_payload",
+                    "Expected a list of observations with DATE and VALUE fields.",
+                )
+
+            response_data = pd.DataFrame(payload)
 
             if len(response_data) == 0:
-                logger.warning(f"No data found for {data_params}")
-                return None
+                message = f"No data found for {data_params}"
+                logger.warning(message)
+                return issue_result("warning", "no_data", message)
 
             response_data['sensor'] = sensor
             response_data['station_id'] = station_id
 
-            return response_data
+            return _ChunkResult(data=response_data, issues=[])
+        except httpx.TimeoutException as exc:
+            return issue_result("error", "timeout", str(exc))
+        except httpx.HTTPStatusError as exc:
+            return issue_result("error", "http_error", str(exc), exc.response.status_code)
+        except httpx.RequestError as exc:
+            return issue_result("error", "request_error", str(exc))
         finally:
             await asyncio.sleep(self.sleep_time)
 
@@ -216,8 +253,6 @@ class OpenMeteoProvider(MeteoProvider):
             requested_sensors = request.sensors
         else:
             requested_sensors = available_sensors
-
-        sensor_codes = available_sensors
 
         start = request.start.astimezone(pytz.timezone(_RETURN_TIMEZONE))
         end = request.end.astimezone(pytz.timezone(_RETURN_TIMEZONE))
@@ -260,8 +295,47 @@ class OpenMeteoProvider(MeteoProvider):
         for task in asyncio.as_completed(tasks):
             request_result = await task  # Await for next result.
             raw_responses.append(request_result)
+        
+        frames = [result.data for result in raw_responses if result.data is not None]
+        if frames:
+            prepared_data = self.transform(
+                raw_data=pd.concat(frames, ignore_index=True),
+                target_timezone=request.tz,
+            )
+        else:
+            prepared_data = pd.DataFrame({
+                "DATE": pd.Series(dtype="str"),
+                "VALUE": pd.Series(dtype="float64"),
+                "sensor": pd.Series(dtype="str"),
+                "station_id": pd.Series(dtype="str"),
+                "datetime": pd.Series(
+                    dtype=pd.DatetimeTZDtype(tz=request.tz)
+                ),
+            })
 
-    def transform(self, raw_data: pd.DataFrame | None, target_timezone: ZoneInfo):
+        n_total = len(raw_responses)
+        n_failed = sum(
+            any(issue.severity == "error" for issue in result.issues)
+            for result in raw_responses
+        )
+        n_succeeded = n_total - n_failed
+        issues = [
+            issue
+            for result in raw_responses
+            for issue in result.issues
+        ]
+        return MeteoResponse(
+            provider = 'OpenMeteoData',
+            request = request,
+            data = prepared_data,
+            issues = issues,
+            requests_total = n_total,
+            requests_succeeded = n_succeeded,
+            requests_failed = n_failed,
+
+        )
+
+    def _transform(self, raw_data: pd.DataFrame | None, target_timezone: ZoneInfo):
 
         if raw_data is None:
             return None
@@ -271,7 +345,7 @@ class OpenMeteoProvider(MeteoProvider):
             raw_data.drop_duplicates(subset = ['DATE', 'station_id', 'sensor'], inplace = True)
         
         # 1. Capture whether it was Summer Time (CEST) before stripping
-        is_dst = raw_data['datetime'].str.contains('CEST')
+        is_dst = raw_data['DATE'].str.contains('CEST')
 
         # 2. Strip the strings
         raw_data['datetime'] =  raw_data['DATE'].str.replace('CEST', '', regex=False).str.replace('CET', '', regex=False)
