@@ -2,12 +2,11 @@ import asyncio
 import datetime
 import logging
 from dataclasses import dataclass
-from itertools import combinations
+from itertools import product
 from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
-import pytz
 
 from ..models import MeteoRequest, MeteoResponse, RequestIssue, StationInfo
 from ..utils import split_dates
@@ -86,7 +85,7 @@ class OpenMeteoProvider(MeteoProvider):
 
     @classmethod
     def name(cls):
-        return "open_meteo_data"
+        return "OpenMeteoData"
 
     @property
     def freq(self):
@@ -126,19 +125,19 @@ class OpenMeteoProvider(MeteoProvider):
             info_dict = {}
             for i in response_data['features']:
                 station_props = i['properties']
-                station_id = str(station_props['SCODE'])
+                current_id = str(station_props['SCODE'])
 
                 ##Get list of sensors for station
                 sensors_response = await self._client.get(
-                        self.sensors_url, params = {"station_code": station_id},
+                        self.sensors_url, params = {"station_code": current_id},
                         timeout=self.timeout
                     )
                 sensors_response.raise_for_status()
                 station_sensors = {str(i['TYPE']) for i in sensors_response.json()}
 
                 station_info = StationInfo(
-                    id = station_id,
-                    provider = self.name,
+                    id = current_id,
+                    provider = self.name(),
                     x = station_props.get('LONG'),
                     y = station_props.get('LAT'),
                     elevation = station_props.get('ALT'),
@@ -146,7 +145,7 @@ class OpenMeteoProvider(MeteoProvider):
                     sensors = station_sensors,                    
                 )
 
-                info_dict[station_id] = station_info
+                info_dict[current_id] = station_info
 
             self.station_info = info_dict
 
@@ -163,10 +162,10 @@ class OpenMeteoProvider(MeteoProvider):
 
     async def get_sensors(self):
         if self.station_info is not None:
-            return {i.sensors for i in self.station_info}
+            return{sensor for station in self.station_info.values() for sensor in station.sensors}
         else:
             info = await self.get_station_info()
-            return {i.sensors for i in info}
+            return {sensor for station in info.values() for sensor in station.sensors}
         
     async def _create_request_task(
         self, station_id: str, date_range: tuple[datetime.datetime, datetime.datetime], sensor: str
@@ -255,16 +254,15 @@ class OpenMeteoProvider(MeteoProvider):
         else:
             requested_sensors = available_sensors
 
-        start = request.start.astimezone(pytz.timezone(_RETURN_TIMEZONE))
-        end = request.end.astimezone(pytz.timezone(_RETURN_TIMEZONE))
+        start = request.start.astimezone(_RETURN_TIMEZONE)
+        end = request.end.astimezone(_RETURN_TIMEZONE)
 
         # use 5min frequency for requests because precipitation is recorded at 5min intervals
         # because other sensors are at 10min intervals, precipitation is later summed 
         # and final data returned at 10min frequency
-        query_end = end - pd.Timedelta(_REQUEST_FREQ)
         dates_split = split_dates(
             start,
-            query_end,
+            end,
             freq=_REQUEST_FREQ,
             n_days=self.chunk_size_days,
             split_on_year=False,
@@ -276,16 +274,21 @@ class OpenMeteoProvider(MeteoProvider):
                 return await self._create_request_task(station_id, date_range, sensor)
 
         ##Build the jobs and async tasks
+        request_issues = []
         jobs = []
         warned_combinations = []
-        for station_id, date_range, sensor in combinations(request.station_ids, dates_split, requested_sensors):
+        for station_id, date_range, sensor in product(request.station_ids, dates_split, requested_sensors):
             if (station_id, sensor) in warned_combinations:
                 continue
             
-            station_info = self.get_station_info(station_id)
+            station_info = await self.get_station_info(station_id)
             if sensor not in station_info.sensors:
-                logger.warning(f"Sensor {sensor} not available for station {station_id}.")
+                message = f"Sensor {sensor} not available for station {station_id}."
+                logger.warning(message)
                 warned_combinations.append((station_id, sensor))
+                request_issues.append(RequestIssue(
+                    severity='warning', code = 'no_data', message = message, station_id = station_id, sensor = sensor, start = start, end = end
+                ))
                 continue
 
             jobs.append((station_id, date_range, sensor))
@@ -299,7 +302,7 @@ class OpenMeteoProvider(MeteoProvider):
         
         frames = [result.data for result in raw_responses if result.data is not None]
         if frames:
-            prepared_data = self.transform(
+            prepared_data = self._transform(
                 raw_data=pd.concat(frames, ignore_index=True),
                 target_timezone=request.tz,
             )
@@ -326,7 +329,7 @@ class OpenMeteoProvider(MeteoProvider):
             for issue in result.issues
         ]
         return MeteoResponse(
-            provider = self.name,
+            provider = self.name(),
             request = request,
             data = prepared_data,
             issues = issues,
@@ -341,9 +344,9 @@ class OpenMeteoProvider(MeteoProvider):
         if raw_data is None:
             return None
 
-        if raw_data[['DATE', 'station_id', 'sensor']].duplicated().any():
-            logger.warning("Found duplicates for ['DATE', 'station_id', 'sensor']. They will be dropped")
-            raw_data.drop_duplicates(subset = ['DATE', 'station_id', 'sensor'], inplace = True)
+        # if raw_data[['DATE', 'station_id', 'sensor']].duplicated().any():
+        #     logger.warning("Found duplicates for ['DATE', 'station_id', 'sensor']. They will be dropped")
+        #     raw_data.drop_duplicates(subset = ['DATE', 'station_id', 'sensor'], inplace = True)
         
         # 1. Capture whether it was Summer Time (CEST) before stripping
         is_dst = raw_data['DATE'].str.contains('CEST')
