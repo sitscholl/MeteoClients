@@ -23,8 +23,8 @@ class MeteoProvider(ABC):
 
     @property
     @abstractmethod
-    def freq(self):
-        """Return frequency string for datetime frequency of provider measurements"""
+    def freq(self) -> str | None:
+        """Return the measurement frequency, or None when sensors have different frequencies"""
         ...
 
     @property
@@ -44,9 +44,9 @@ class MeteoProvider(ABC):
         ...
 
     @abstractmethod
-    async def get_station_info(self, station_id: str | None) -> dict[str, StationInfo]:
+    async def get_station_info(self, station_id: str | None = None) -> dict[str, StationInfo] | StationInfo:
         """
-        Query information for a given station from the source
+        Return all stations or one station; raise KeyError for an unknown station.
 
         Args:
             station_id (str): The unique identifier for the station.

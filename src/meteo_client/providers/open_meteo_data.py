@@ -17,7 +17,7 @@ logger = logging.getLogger(__name__)
 _RETURN_TIMEZONE = ZoneInfo('Europe/Rome')
 _REQUEST_FREQ = "5min"
 
-###Sensor description for ProvinceAPI
+###Sensor description for OpenMeteoProvider
 # LT = Lufttemperatur in °C
 # LF = Luftfeuchte in %
 # N = Niederschlag in mm
@@ -68,44 +68,46 @@ class OpenMeteoProvider(MeteoProvider):
         self._client = None
 
     async def __aenter__(self):
-        logger.debug("Opening ProvinceAPI session")
+        logger.debug("Opening OpenMeteoProvider session")
         self._client = httpx.AsyncClient()
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        logger.debug("Closing ProvinceAPI session")
+        logger.debug("Closing OpenMeteoProvider session")
         if self._client is not None:
             await self._client.aclose()
 
     def __enter__(self):
-        raise RuntimeError("Use 'async with ProvinceAPI()' for async context management.")
+        raise RuntimeError("Use 'async with OpenMeteoProvider()' for async context management.")
 
     def __exit__(self, exc_type, exc_value, traceback):
-        raise RuntimeError("Use 'async with ProvinceAPI()' for async context management.")
+        raise RuntimeError("Use 'async with OpenMeteoProvider()' for async context management.")
 
     @classmethod
     def name(cls):
         return "OpenMeteoData"
 
     @property
-    def freq(self):
-        return "10min"
+    def freq(self) -> str | None:
+        """No uniform frequency: precipitation is 5min, other sensors 10min."""
+        return None
 
     @property
     def inclusive(self):
         return "both"
         
-    async def get_station_info(self, station_id: str | None = None) -> dict[str, StationInfo]:
+    async def get_station_info(self, station_id: str | None = None) -> dict[str, StationInfo] | StationInfo:
+        """Return all stations, or one station; raise KeyError for an unknown ID."""
         if self.station_info is not None:
             if station_id is not None:
-                return self.station_info.get(station_id, {})
+                return self.station_info[station_id]
             return self.station_info
 
         async with self._station_info_lock:
 
             if self.station_info is not None:
                 if station_id is not None:
-                    return self.station_info.get(station_id, {})
+                    return self.station_info[station_id]
                 return self.station_info
 
             if self._client is None:
@@ -150,7 +152,7 @@ class OpenMeteoProvider(MeteoProvider):
             self.station_info = info_dict
 
             if station_id is not None:
-                return self.station_info.get(station_id, {})
+                return self.station_info[station_id]
             return self.station_info
 
     async def get_station_codes(self):
@@ -225,6 +227,16 @@ class OpenMeteoProvider(MeteoProvider):
                 logger.warning(message)
                 return issue_result("warning", "no_data", message)
 
+            try:
+                self._parse_dates(response_data["DATE"])
+                response_data["VALUE"] = pd.to_numeric(response_data["VALUE"], errors="raise")
+                if response_data["VALUE"].isin([float("inf"), float("-inf")]).any():
+                    raise ValueError("VALUE must be finite or null.")
+                if any(isinstance(row["VALUE"], bool) for row in payload):
+                    raise ValueError("VALUE must be numeric or null, not boolean.")
+            except (ValueError, TypeError, OverflowError) as exc:
+                return issue_result("error", "invalid_payload", str(exc))
+
             response_data['sensor'] = sensor
             response_data['station_id'] = station_id
 
@@ -257,9 +269,7 @@ class OpenMeteoProvider(MeteoProvider):
         start = request.start.astimezone(_RETURN_TIMEZONE)
         end = request.end.astimezone(_RETURN_TIMEZONE)
 
-        # use 5min frequency for requests because precipitation is recorded at 5min intervals
-        # because other sensors are at 10min intervals, precipitation is later summed 
-        # and final data returned at 10min frequency
+        # Split on the finest native interval; preserve each sensor\'s resolution.
         dates_split = split_dates(
             start,
             end,
@@ -269,7 +279,7 @@ class OpenMeteoProvider(MeteoProvider):
         )
 
         semaphore = asyncio.Semaphore(self.max_concurrent_requests)
-        async def fetch(station_id: str, date_range: tuple[datetime, datetime], sensor: str):
+        async def fetch(station_id: str, date_range: tuple[datetime.datetime, datetime.datetime], sensor: str):
             async with semaphore:
                 return await self._create_request_task(station_id, date_range, sensor)
 
@@ -292,13 +302,18 @@ class OpenMeteoProvider(MeteoProvider):
                 continue
 
             jobs.append((station_id, date_range, sensor))
-        tasks = [fetch(station_id, date_range, sensor) for station_id, date_range, sensor in jobs]
+        tasks = [asyncio.create_task(fetch(*job)) for job in jobs]
         
         ##Get the data from the tasks
         raw_responses = []
-        for task in asyncio.as_completed(tasks):
-            request_result = await task  # Await for next result.
-            raw_responses.append(request_result)
+        try:
+            for task in asyncio.as_completed(tasks):
+                raw_responses.append(await task)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
         
         frames = [result.data for result in raw_responses if result.data is not None]
         if frames:
@@ -339,30 +354,30 @@ class OpenMeteoProvider(MeteoProvider):
 
         )
 
-    def _transform(self, raw_data: pd.DataFrame | None, target_timezone: ZoneInfo):
+    @staticmethod
+    def _parse_dates(dates: pd.Series) -> pd.Series:
+        """Validate provider timestamps and resolve their explicit CET/CEST offsets."""
+        valid = dates.astype("string").str.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:CET|CEST)", na=False
+        )
+        if not valid.all():
+            raise ValueError("DATE must contain a timestamp ending in CET or CEST.")
+        # Explicit offsets distinguish both occurrences of the autumn repeated hour.
+        with_offsets = dates.str.replace("CEST", "+0200", regex=False).str.replace(
+            "CET", "+0100", regex=False
+        )
+        parsed = pd.to_datetime(
+            with_offsets, format="%Y-%m-%dT%H:%M:%S%z", utc=True, errors="raise"
+        )
+        local = parsed.dt.tz_convert(_RETURN_TIMEZONE)
+        expected = dates.str.replace("CEST", "", regex=False).str.replace("CET", "", regex=False)
+        if not local.dt.strftime("%Y-%m-%dT%H:%M:%S").eq(expected).all():
+            raise ValueError("DATE has an invalid local time or CET/CEST designation.")
+        return parsed
 
+    def _transform(self, raw_data: pd.DataFrame | None, target_timezone: datetime.tzinfo):
         if raw_data is None:
             return None
-
-        # if raw_data[['DATE', 'station_id', 'sensor']].duplicated().any():
-        #     logger.warning("Found duplicates for ['DATE', 'station_id', 'sensor']. They will be dropped")
-        #     raw_data.drop_duplicates(subset = ['DATE', 'station_id', 'sensor'], inplace = True)
-        
-        # 1. Capture whether it was Summer Time (CEST) before stripping
-        is_dst = raw_data['DATE'].str.contains('CEST')
-
-        # 2. Strip the strings
-        raw_data['datetime'] =  raw_data['DATE'].str.replace('CEST', '', regex=False).str.replace('CET', '', regex=False)
-
-        # 3. Convert to naive datetime
-        raw_data['datetime'] = pd.to_datetime(raw_data['datetime'], format="%Y-%m-%dT%H:%M:%S")
-
-        # 4. Localize using the mask to resolve ambiguity
-        # ambiguous=is_dst tells pandas: "If this hour repeats, use the DST version if is_dst is True"
-        raw_data['datetime'] = raw_data['datetime'].dt.tz_localize(
-            _RETURN_TIMEZONE, 
-            ambiguous=is_dst,
-            nonexistent='shift_forward' # handle the spring "gap" too
-        ).dt.tz_convert(target_timezone)
-
+        raw_data = raw_data.copy()
+        raw_data["datetime"] = self._parse_dates(raw_data["DATE"]).dt.tz_convert(target_timezone)
         return raw_data.sort_values(["datetime", "station_id"]).reset_index(drop=True)
