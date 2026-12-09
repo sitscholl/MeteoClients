@@ -82,4 +82,4 @@ class MeteoProvider(ABC):
             end = end,
             sensors = sensors
         )
-        return self._get_data(meteo_request)
+        return await self._get_data(meteo_request)
