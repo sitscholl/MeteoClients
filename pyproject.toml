@@ -1,0 +1,18 @@
+[project]
+name = "meteo-client"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "sitscholl", email = "tscholl.simon@gmail.com" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "httpx>=0.29.0",
+    "pandas>=3.1.2",
+    "pydantic>=2.14.4",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"

@@ -1,0 +1,319 @@
+import asyncio
+import datetime
+import logging
+from dataclasses import dataclass
+from itertools import combinations
+from zoneinfo import ZoneInfo
+
+import httpx
+import pandas as pd
+import pytz
+
+from ..models import MeteoRequest, MeteoResponse, RequestIssue, StationInfo
+from ..utils import split_dates
+from .base import MeteoProvider
+
+logger = logging.getLogger(__name__)
+
+_RETURN_TIMEZONE = ZoneInfo('Europe/Rome')
+_REQUEST_FREQ = "5min"
+
+###Sensor description for ProvinceAPI
+# LT = Lufttemperatur in °C
+# LF = Luftfeuchte in %
+# N = Niederschlag in mm
+# WG = mittlere Windgeschwindigkeit in m/s
+# WR = mittlere Windrichtung in Grad
+# WG.BOE = Windböe in m/s
+# LD.RED = reduzierter Luftdruck in hPa
+# SD = Sonnenscheindauer in Sekunden
+# GS = Globalstrahlung in W/m²
+# HS = Schneehöhe in cm
+# W = Wasserstand in cm
+# Q = Durchfluss in m³/s
+
+@dataclass
+class _ChunkResult:
+    data: pd.DataFrame | None
+    issues: list[RequestIssue]
+
+class OpenMeteoProvider(MeteoProvider):
+
+    base_url = "https://geoservices.buergernetz.bz.it/services/meteo/v1"
+    sensors_url = base_url + "/sensors"
+    stations_url = base_url + "/stations"
+    timeseries_url = base_url + "/timeseries"
+
+    def __init__(
+            self, 
+            chunk_size_days: int = 365, 
+            timeout: int = 20, 
+            max_concurrent_requests: int = 5,
+            sleep_time: int = 1,
+            **kwargs
+        ):
+        super().__init__()
+
+        self.chunk_size_days = chunk_size_days
+        self.timeout = timeout
+
+        if max_concurrent_requests < 1:
+            raise ValueError(f"max concurrent requests should be greater than 0. Got {max_concurrent_requests}")
+
+        self.max_concurrent_requests = max_concurrent_requests
+        self.sleep_time = sleep_time
+
+        self.station_info = None
+        self._station_info_lock = asyncio.Lock()
+
+        self._client = None
+
+    async def __aenter__(self):
+        logger.debug("Opening ProvinceAPI session")
+        self._client = httpx.AsyncClient()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        logger.debug("Closing ProvinceAPI session")
+        if self._client is not None:
+            await self._client.aclose()
+
+    def __enter__(self):
+        raise RuntimeError("Use 'async with ProvinceAPI()' for async context management.")
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        raise RuntimeError("Use 'async with ProvinceAPI()' for async context management.")
+
+    @classmethod
+    def name(cls):
+        return "open_meteo_data"
+
+    @property
+    def freq(self):
+        return "10min"
+
+    @property
+    def inclusive(self):
+        return "both"
+        
+    async def get_station_info(self, station_id: str | None = None) -> dict[str, StationInfo]:
+        if self.station_info is not None:
+            if station_id is not None:
+                return self.station_info.get(station_id, {})
+            return self.station_info
+
+        async with self._station_info_lock:
+
+            if self.station_info is not None:
+                if station_id is not None:
+                    return self.station_info.get(station_id, {})
+                return self.station_info
+
+            if self._client is None:
+                raise ValueError("Initialize client before querying station info")
+
+            response = await self._client.get(
+                    self.stations_url, 
+                    timeout=self.timeout
+                )
+            response.raise_for_status()
+
+            response_data = response.json()
+
+            if len(response_data['features']) == 0:
+                raise ValueError("Error retrieving station info. Response data contains no features")
+
+            info_dict = {}
+            for i in response_data['features']:
+                station_props = i['properties']
+                station_id = str(station_props['SCODE'])
+
+                ##Get list of sensors for station
+                sensors_response = await self._client.get(
+                        self.sensors_url, params = {"station_code": station_id},
+                        timeout=self.timeout
+                    )
+                sensors_response.raise_for_status()
+                station_sensors = {str(i['TYPE']) for i in sensors_response.json()}
+
+                station_info = StationInfo(
+                    id = station_id,
+                    x = station_props.get('LONG'),
+                    y = station_props.get('LAT'),
+                    elevation = station_props.get('ALT'),
+                    name = station_props.get('NAME_D'),
+                    sensors = station_sensors,                    
+                )
+
+                info_dict[station_id] = station_info
+
+            self.station_info = info_dict
+
+            if station_id is not None:
+                return self.station_info.get(station_id, {})
+            return self.station_info
+
+    async def get_station_codes(self):
+        if self.station_info is not None:
+            return list(self.station_info.keys())
+        else:
+            info = await self.get_station_info()
+            return list(info.keys())
+
+    async def get_sensors(self):
+        if self.station_info is not None:
+            return {i.sensors for i in self.station_info}
+        else:
+            info = await self.get_station_info()
+            return {i.sensors for i in info}
+        
+    async def _create_request_task(
+        self, station_id: str, date_range: tuple[datetime, datetime], sensor: str
+        ):
+
+        if self._client is None:
+            raise ValueError("Initialize client before requesting data")
+        
+        try:
+            query_start, query_end = date_range
+            data_params = {
+                "station_code": station_id,
+                "sensor_code": sensor,
+                "date_from": query_start.strftime("%Y%m%d%H%M"),
+                "date_to": query_end.strftime("%Y%m%d%H%M")
+            }
+            response = await self._client.get(
+                    self.timeseries_url, params = data_params,
+                    timeout=self.timeout
+                )
+            response.raise_for_status()
+
+            response_data = pd.DataFrame(response.json())
+
+            if len(response_data) == 0:
+                logger.warning(f"No data found for {data_params}")
+                return None
+
+            response_data['sensor'] = sensor
+            response_data['station_id'] = station_id
+
+            return response_data
+        finally:
+            await asyncio.sleep(self.sleep_time)
+
+    async def _get_data(self, request: MeteoRequest) -> MeteoResponse:
+
+        available_station_ids = await self.get_station_codes()
+        invalid_station_ids = [i for i in request.station_ids if i not in available_station_ids]
+        if len(invalid_station_ids) > 0:
+            raise ValueError(f"Invalid station_ids {invalid_station_ids}. Choose from {available_station_ids}")
+        
+        available_sensors = await self.get_sensors()
+        if request.sensors is not None:
+            invalid_sensors = [i for i in request.sensors if i not in available_sensors]
+            if len(invalid_sensors) > 0:
+                raise ValueError(f"Invalid sensors {invalid_sensors}. Choose from {available_sensors}")
+            requested_sensors = request.sensors
+        else:
+            requested_sensors = available_sensors
+
+        sensor_codes = available_sensors
+
+        start = request.start.astimezone(pytz.timezone(_RETURN_TIMEZONE))
+        end = request.end.astimezone(pytz.timezone(_RETURN_TIMEZONE))
+
+        # use 5min frequency for requests because precipitation is recorded at 5min intervals
+        # because other sensors are at 10min intervals, precipitation is later summed 
+        # and final data returned at 10min frequency
+        query_end = end - pd.Timedelta(_REQUEST_FREQ)
+        dates_split = split_dates(
+            start,
+            query_end,
+            freq=_REQUEST_FREQ,
+            n_days=self.chunk_size_days,
+            split_on_year=False,
+        )
+
+        semaphore = asyncio.Semaphore(self.max_concurrent_requests)
+        async def fetch(station_id: str, date_range: tuple[datetime, datetime], sensor: str):
+            async with semaphore:
+                return await self._create_request_task(station_id, date_range, sensor)
+
+        ##Build the jobs and async tasks
+        jobs = []
+        warned_combinations = []
+        for station_id, date_range, sensor in combinations(request.station_ids, dates_split, requested_sensors):
+            if (station_id, sensor) in warned_combinations:
+                continue
+            
+            station_info = self.get_station_info(station_id)
+            if sensor not in station_info.sensors:
+                logger.warning(f"Sensor {sensor} not available for station {station_id}.")
+                warned_combinations.append((station_id, sensor))
+                continue
+
+            jobs.append((station_id, date_range, sensor))
+        tasks = [fetch(station_id, date_range, sensor) for station_id, date_range, sensor in jobs]
+        
+        ##Get the data from the tasks
+        raw_responses = []
+        for task in asyncio.as_completed(tasks):
+            request_result = await task  # Await for next result.
+            raw_responses.append(request_result)
+
+    def transform(self, raw_data: pd.DataFrame | None, target_timezone: ZoneInfo):
+
+        if raw_data is None:
+            return None
+
+        if raw_data[['DATE', 'station_id', 'sensor']].duplicated().any():
+            logger.warning("Found duplicates for ['DATE', 'station_id', 'sensor']. They will be dropped")
+            raw_data.drop_duplicates(subset = ['DATE', 'station_id', 'sensor'], inplace = True)
+        
+        # 1. Capture whether it was Summer Time (CEST) before stripping
+        is_dst = raw_data['datetime'].str.contains('CEST')
+
+        # 2. Strip the strings
+        raw_data['datetime'] =  raw_data['DATE'].str.replace('CEST', '', regex=False).str.replace('CET', '', regex=False)
+
+        # 3. Convert to naive datetime
+        raw_data['datetime'] = pd.to_datetime(raw_data['datetime'], format="%Y-%m-%dT%H:%M:%S")
+
+        # 4. Localize using the mask to resolve ambiguity
+        # ambiguous=is_dst tells pandas: "If this hour repeats, use the DST version if is_dst is True"
+        raw_data['datetime'] = raw_data['datetime'].dt.tz_localize(
+            _RETURN_TIMEZONE, 
+            ambiguous=is_dst,
+            nonexistent='shift_forward' # handle the spring "gap" too
+        ).dt.tz_convert(target_timezone)
+
+        return raw_data.sort_values(["datetime", "station_id"]).reset_index(drop=True)
+
+
+if __name__ == '__main__':
+    
+    import logging
+
+    logging.basicConfig(level = logging.DEBUG, force = True)
+
+    async def run_test():
+        start = datetime.datetime(2026, 1, 14)
+        end = datetime.datetime(2026, 10, 21)
+
+        pr_handler = ProvinceAPI()
+        async with pr_handler as meteo_handler:
+
+            st_info = await meteo_handler.get_station_info("86900MS")
+            print(st_info)
+
+            data = await meteo_handler.get_data(
+                target_timezone=ZoneInfo("Europe/Rome"),
+                station_id = '86900MS',
+                sensor_codes = ["LT", 'N', 'LF'],
+                start = start,
+                end = end,
+            )
+        print(data)
+        return data
+
+    data = asyncio.run(run_test())
