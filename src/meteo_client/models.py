@@ -1,10 +1,16 @@
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, tzinfo
 from typing import Annotated, Literal, Self
-from zoneinfo import ZoneInfo
 
 import pandas as pd
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator, StringConstraints
+from pydantic import (
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StringConstraints,
+    model_validator,
+)
 
 
 def parse_datetime(value) -> datetime:
@@ -21,7 +27,7 @@ def parse_datetime(value) -> datetime:
 
     return parsed.to_pydatetime()
 
-def to_utc_timestamp(input: datetime.datetime | pd.Timestamp | str, raise_missing_timezone: bool = False):
+def to_utc_timestamp(input: datetime | pd.Timestamp | str, raise_missing_timezone: bool = False):
     
     ts = pd.Timestamp(input)
     if ts.tz is None:
@@ -68,7 +74,7 @@ class MeteoRequest(BaseModel):
         return self
 
     @property
-    def tz(self) -> datetime.tzinfo:
+    def tz(self) -> tzinfo:
         return self.start.tzinfo
 
 @dataclass(frozen=True)

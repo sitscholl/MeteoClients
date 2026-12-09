@@ -323,7 +323,7 @@ class OpenMeteoProvider(MeteoProvider):
             for result in raw_responses
         )
         n_succeeded = n_total - n_failed
-        issues = [
+        issues = request_issues + [
             issue
             for result in raw_responses
             for issue in result.issues
