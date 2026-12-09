@@ -21,6 +21,18 @@ def parse_datetime(value) -> datetime:
 
     return parsed.to_pydatetime()
 
+def to_utc_timestamp(input: datetime.datetime | pd.Timestamp | str, raise_missing_timezone: bool = False):
+    
+    ts = pd.Timestamp(input)
+    if ts.tz is None:
+        if raise_missing_timezone:
+            raise ValueError("Missing timezone in input date")
+        ts = ts.tz_localize('UTC')
+    else:
+        ts = ts.tz_convert('UTC')
+
+    return ts
+
 
 Identifier = Annotated[
     str,
@@ -50,14 +62,14 @@ class MeteoRequest(BaseModel):
 
     @model_validator(mode='after')
     def validate_dates(self) -> Self:        
-        if self.start > self.end:
+        if to_utc_timestamp(self.start) >= to_utc_timestamp(self.end):
             raise ValueError("start date must be before end date")
 
         return self
 
     @property
-    def tz(self) -> ZoneInfo:
-        return ZoneInfo(self.start.tzinfo)
+    def tz(self) -> datetime.tzinfo:
+        return self.start.tzinfo
 
 @dataclass(frozen=True)
 class RequestIssue:
