@@ -7,7 +7,13 @@ from zoneinfo import ZoneInfo
 import httpx
 import pandas as pd
 
-from ..models import MeteoRequest, MeteoResponse, RequestIssue, StationInfo
+from ..models import (
+    MeteoRequest,
+    MeteoResponse,
+    RequestIssue,
+    StationInfo,
+    output_data_schema,
+)
 from ..utils import split_dates
 from .base import MeteoProvider
 from .types import ChunkResult
@@ -315,15 +321,7 @@ class OpenMeteoProvider(MeteoProvider):
                 target_timezone=request.tz,
             )
         else:
-            prepared_data = pd.DataFrame({
-                "DATE": pd.Series(dtype="str"),
-                "VALUE": pd.Series(dtype="float64"),
-                "sensor": pd.Series(dtype="str"),
-                "station_id": pd.Series(dtype="str"),
-                "datetime": pd.Series(
-                    dtype=pd.DatetimeTZDtype(tz=request.tz)
-                ),
-            })
+            prepared_data = output_data_schema.example(size=0)
 
         n_total = len(raw_responses)
         n_failed = sum(
@@ -373,4 +371,5 @@ class OpenMeteoProvider(MeteoProvider):
             return None
         raw_data = raw_data.copy()
         raw_data["datetime"] = self._parse_dates(raw_data["DATE"]).dt.tz_convert(target_timezone)
+        raw_data = raw_data.rename({'VALUE': 'value'}).drop(columns=['DATE'])
         return raw_data.sort_values(["datetime", "station_id"]).reset_index(drop=True)
