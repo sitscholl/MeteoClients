@@ -3,6 +3,7 @@ from datetime import datetime, tzinfo
 from typing import Annotated, Literal, Self
 
 import pandas as pd
+import pandera.pandas as pa
 from pydantic import (
     BaseModel,
     BeforeValidator,
@@ -48,7 +49,7 @@ Identifier = Annotated[
 
 class StationInfo(BaseModel):
     id: str
-    provider: Literal['OpenMeteoData']
+    provider: Literal['OpenMeteoData', 'Beratungsring']
     name: str | None = None
     x: float
     y: float
@@ -88,12 +89,34 @@ class RequestIssue:
     end: datetime
     status_code: int | None = None
 
+def is_timezone_aware(s) -> bool:
+    if s.empty:
+        return True
+    if not pd.api.types.is_datetime64_any_dtype(s):
+        return False
+    return getattr(s.dt, "tz", None) is not None
+
+output_data_schema = pa.DataFrameSchema(
+    columns={
+        "datetime": pa.Column(pd.DatetimeTZDtype, nullable=False),
+        "station_id": pa.Column(str, coerce=True, nullable=False),
+        "sensor": pa.Column(str, nullable=False, required=True),
+        "value": pa.Column(float, nullable = True, required = True, coerce = True)
+    },
+    index = pa.Index(int),
+    # unique = ['datetime', 'station_id'],
+    strict = False
+)
+
 @dataclass
 class MeteoResponse:
-    provider: Literal['OpenMeteoData']
+    provider: Literal['OpenMeteoData', 'Beratungsring']
     request: MeteoRequest
     data: pd.DataFrame
     issues: list[RequestIssue]
     requests_total: int
     requests_succeeded: int
     requests_failed: int
+
+    def __post_init__(self):
+        output_data_schema.validate(self.data)
