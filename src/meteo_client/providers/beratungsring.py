@@ -5,13 +5,13 @@ import logging
 import re
 from datetime import tzinfo
 from itertools import product
-from pathlib import Path
+from importlib.resources import files
 from typing import ClassVar
 from zoneinfo import ZoneInfo
 
 import httpx
-import numpy as np
 import pandas as pd
+from pandera.errors import SchemaError, SchemaErrors, ParserError
 
 from ..models import (
     MeteoRequest,
@@ -19,6 +19,7 @@ from ..models import (
     RequestIssue,
     StationInfo,
     output_data_schema,
+    empty_output_data,
 )
 from ..utils import split_dates
 from .base import MeteoProvider
@@ -45,7 +46,6 @@ SBR_RENAME = {
         "Ber.": "irrigation",
         "Bn": "leaf_wetness",
         "BMp": "millsperiode_start",
-        "rainStart": "rain_start"
 }
 
 class SBRMeteo(MeteoProvider):
@@ -57,7 +57,6 @@ class SBRMeteo(MeteoProvider):
     base_url = "https://www3.beratungsring.org"
     login_url = base_url + "/mein-sbr/login"
     timeseries_url = base_url + "/wetterstationen-custom"
-    stations_url = 'data/sbr.geojson'
     user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
     ##Possible values for certain columns. May change over time, add new values here
@@ -88,32 +87,22 @@ class SBRMeteo(MeteoProvider):
         self.max_concurrent_requests = max_concurrent_requests
         self.sleep_time = sleep_time
 
-        station_info_file = Path(self.stations_url)
-        if not station_info_file.is_absolute():
-            station_info_file = Path(__file__).resolve().parents[2] / station_info_file
-        
-        if not station_info_file.exists():
-            raise ValueError(f"Station info file for SBRMeteo not found. Got {station_info_file}")
-        else:
-            with station_info_file.open("r", encoding="utf-8") as file:
-                info_data = json.load(file)
+        resource = files("meteo_client").joinpath("data", "sbr.geojson")
+        info_data = json.loads(resource.read_text(encoding="utf-8"))
+        if not isinstance(info_data, dict) or not info_data.get("features"):
+            raise ValueError("Bundled SBR station metadata contains no features")
+        self.station_info = {}
+        for feature in info_data["features"]:
+            props = feature["properties"]
+            station_id = str(props["st_id"])
+            self.station_info[station_id] = StationInfo(
+                id=station_id, provider=self.name(),
+                x=props["lon"], y=props["lat"], name=props.get("st_name"),
+                sensors=set(SBR_RENAME.values()) - {"datetime"},
+            )
+        self._client = None
+        logger.info("Loaded %s SBR stations", len(self.station_info))
 
-            if info_data is None or not 'features' in info_data or len(info_data['features']) == 0:
-                raise ValueError(f"Invalid station info data: {info_data}")
-            
-            self.station_info = {str(i['properties']['st_id']): StationInfo(
-                                    id = str(i['properties']['st_id']),
-                                    provider = self.name(),
-                                    y = i['properties'].get('lat'),
-                                    x = i['properties'].get('lon'),
-                                    elevation = None,
-                                    name = i['properties'].get('st_name'),
-                                    sensors = list(SBR_RENAME.keys())
-                                ) for i in info_data['features']}
-
-            self._client = None
-            logger.info(f"Loaded station info file with {len(self.station_info)} stations.")
-        
     @classmethod
     def name(cls):
         return "Beratungsring"
@@ -132,8 +121,9 @@ class SBRMeteo(MeteoProvider):
         self._client = httpx.AsyncClient(timeout = self.timeout)
         try:
             await self._authenticate()
-        except Exception as e:
+        except BaseException:
             await self._client.aclose()
+            self._client = None
             raise
         return self
 
@@ -142,6 +132,7 @@ class SBRMeteo(MeteoProvider):
         logger.debug("Closing Beratungsring session")
         if self._client is not None:
             await self._client.aclose()
+            self._client = None
 
     async def _authenticate(self):
         """
@@ -208,10 +199,12 @@ class SBRMeteo(MeteoProvider):
         return list(self.station_info.keys())
 
     async def get_sensors(self, station_id: str | None = None):
-        return [i for i in SBR_RENAME if i != 'Datum']
+        if station_id is not None:
+            return set((await self.get_station_info(station_id)).sensors)
+        return set(SBR_RENAME.values()) - {"datetime"}
 
     async def _create_request_task(
-        self, station_id: str, date_range: tuple[datetime, datetime], data_type
+        self, station_id: str, date_range: tuple[datetime.datetime, datetime.datetime], data_type
         ):
         ##watch out for station_id format, should be int??
 
@@ -229,7 +222,7 @@ class SBRMeteo(MeteoProvider):
                         code=code,
                         message=message,
                         station_id=station_id,
-                        sensor=sensor,
+                        sensor=None,
                         start=query_start,
                         end=query_end,
                         status_code=status_code,
@@ -239,7 +232,6 @@ class SBRMeteo(MeteoProvider):
             data_headers = {
                 "User-Agent": self.user_agent,
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7",
-                "Accept-Encoding": "gzip, deflate, br, zstd",
                 "Accept-Language": "en-US,en;q=0.9"
             }
             data_params = {
@@ -260,31 +252,19 @@ class SBRMeteo(MeteoProvider):
             )
             response.raise_for_status()
             
-            payload = response.text
             try:
-                rows = self._extract_data_from_text(payload)
-            except Exception as e:
-                message = "Error extracting data from response text"
-                logger.error(message)
-                return issue_result("error", "parsing_error", message)
-
-            if len(rows) == 0:
-                message = "No data extracted from response text"
-                logger.error(message)
-                return issue_result("error", "parsing_error", message)
-
-            try:
+                rows = self._extract_data_from_text(response.text)
+                if not rows:
+                    return issue_result("warning", "no_data", "No observations available")
                 raw_data = self._get_formatted_tbl(rows)
-            except Exception as e:
-                message = "Error formatting extracted data"
-                logger.error(message)
-                return issue_result("error", "parsing_error", message)
-
-            if len(raw_data) == 0:
-                message = "No data available"
-                logger.warning(message)
-                return issue_result("warning", "no_data", message)
-            
+                if not raw_data["station_id"].eq(station_id).all():
+                    raise ValueError("Response contains an unexpected station ID")
+                # Validate each chunk before accepting it, preserving other chunks on failure.
+                normalized = self._transform(raw_data, _RETURN_TIMEZONE)
+                if normalized.empty:
+                    return issue_result("warning", "no_data", "No supported measurements available")
+            except (ValueError, TypeError, OverflowError, SchemaError, SchemaErrors, ParserError) as exc:
+                return issue_result("error", "invalid_payload", str(exc))
             return ChunkResult(data=raw_data, issues=[])
         except httpx.TimeoutException as exc:
             return issue_result("error", "timeout", str(exc))
@@ -347,9 +327,11 @@ class SBRMeteo(MeteoProvider):
                 target_timezone=request.tz,
             )
             if request.sensors is not None:
-                prepared_data = prepared_data.loc[prepared_data['sensor'].isin(request.sensors)]
+                prepared_data = prepared_data.loc[
+                    prepared_data["sensor"].isin(request.sensors)
+                ].reset_index(drop=True)
         else:
-            prepared_data = output_data_schema.example(size=0)
+            prepared_data = empty_output_data(request.tz)
 
         n_total = len(raw_responses)
         n_failed = sum(
@@ -372,176 +354,68 @@ class SBRMeteo(MeteoProvider):
             requests_failed = n_failed,
         )
 
-    def _transform(self, raw_data: pd.DataFrame | None, target_timezone: tzinfo) -> pd.DataFrame | None:
-        """
-        Transform the raw HTML responses into a standardized DataFrame format.
-        
-        Args:
-            raw_data: List of raw HTML response texts
-            
-        Returns:
-            pd.DataFrame: Transformed data in standardized format
-        """
-        if raw_data is None:
-            return None
-            
-        ## Drop unnecessary columns
-        for col_drop in self._DROP_COLUMNS:
-            if col_drop in raw_data.columns:
-                raw_data.drop(columns = col_drop, inplace = True)
-            
-        raw_data = raw_data.rename(columns = SBR_RENAME)
+    def _transform(self, raw_data: pd.DataFrame, target_timezone: tzinfo) -> pd.DataFrame:
+        """Return numeric measurements only; event timestamps are not sensors."""
+        renamed = raw_data.rename(columns=SBR_RENAME)
+        measurement_columns = [
+            name for name in SBR_RENAME.values()
+            if name != "datetime" and name in renamed.columns
+        ]
+        result = renamed.melt(
+            id_vars=["station_id", "datetime"], value_vars=measurement_columns,
+            value_name="value", var_name="sensor",
+        )
+        result["datetime"] = result["datetime"].dt.tz_convert(target_timezone).dt.as_unit("ns")
+        result = result[["datetime", "station_id", "sensor", "value"]]
+        return output_data_schema.validate(
+            result.sort_values(["datetime", "station_id", "sensor"]).reset_index(drop=True)
+        )
 
-        raw_data = raw_data.melt(id_vars = ['station_id', 'datetime'], value_name = 'value', var_name = 'sensor')
-
-        # if raw_data[['datetime', 'station_id', 'model']].duplicated().any():
-        #     logger.warning("Found duplicates for ['datetime', 'station_id', 'model']. They will be dropped")
-        #     raw_data.drop_duplicates(subset = ['datetime', 'station_id', 'model'], inplace = True)
-
-        raw_data['datetime'] = raw_data['datetime'].dt.tz_convert(target_timezone)
-        return raw_data.sort_values(["datetime", "station_id"]).reset_index(drop=True)
-
-    def _extract_data_from_text(
-        self,
-        text: str,
-        pattern: str = r"let\s+dataSetOnLoad\s*=\s*prepareDataset\(\[\[(\{.*?\})\]\]",
-        n_group: int = 1,
-    ) -> list[dict[str, str]]:
-        """
-        Extracts data from the HTML response text based on a given pattern.
-
-        Args:
-            text (str): The HTML response text.
-            pattern (str): The regex pattern to search for.
-            n_group (int): The group number to extract from the regex match.
-            
-        Returns:
-            List[Dict[str, str]]: A list of dictionaries, where each dictionary represents a row of data.
-        """
-        p_match = re.search(pattern, text, re.DOTALL)
-        if not p_match:
-            raise ValueError(f"Could not find pattern {pattern} in the text.")
-
-        text = p_match.group(n_group)
-        data = [i.strip('}').strip('{').split(',') for i in text.split('},{')]
-
-        rows = []
-        for n in data:
-            row = {j.split(':')[0]: j.split(':')[1] for j in n if ':' in j}
-            if row:  # Only add non-empty rows
-                rows.append(row)
-                
+    def _extract_data_from_text(self, text: str) -> list[dict]:
+        """Decode the JSON array passed to prepareDataset without executing JavaScript."""
+        match = re.search(r"\b(?:let|const|var)\s+dataSetOnLoad\s*=\s*prepareDataset\s*\(", text)
+        if match is None:
+            raise ValueError("Could not find dataSetOnLoad in the response")
+        payload, _ = json.JSONDecoder().raw_decode(text[match.end():].lstrip())
+        if not isinstance(payload, list):
+            raise ValueError("Expected an array of datasets")
+        if not payload:
+            return []
+        if len(payload) != 1 or not isinstance(payload[0], list):
+            raise ValueError("Expected one observation dataset")
+        rows = payload[0]
+        if any(not isinstance(row, dict) for row in rows):
+            raise ValueError("Expected observation objects")
         return rows
 
-    def _assign_dtype(self, tbl: pd.DataFrame) -> pd.DataFrame:
-        """
-        Assigns appropriate data types to DataFrame columns based on sbr_colmap.
-        
-        Args:
-            tbl: Input DataFrame
-            
-        Returns:
-            pd.DataFrame: DataFrame with corrected data types
-        """
-        tbl_re = tbl.copy()
-        for col in tbl_re.columns:
-            try:
-                unit = sbr_colmap.get(col, {'einheit': ''})['einheit']
-
-                # normalize null-ish sentinels
-                tbl_re[col] = tbl_re[col].replace({"null": np.nan, "NULL": np.nan, None: np.nan})
-
-                if unit in ["mm", "degC", "%", "m*s-1"]:
-                    tbl_re[col] = pd.to_numeric(tbl_re[col], errors="coerce").astype("float64")
-                elif unit == "Ein/Aus":
-                    tbl_re[col] = pd.to_numeric(tbl_re[col], errors="coerce").astype("Int64")
-                else:
-                    tbl_re[col] = tbl_re[col].astype(str)
-            except Exception as e:
-                logger.warning(f"Error assigning dtype of column {col}: {e}")
-                
-        return tbl_re
-
-    def _get_formatted_tbl(self, rows: list[dict[str, str]]) -> pd.DataFrame:
-        """
-        Formats the extracted data into a pandas DataFrame.
-
-        Args:
-            rows: A list of dictionaries, where each dictionary represents a row of data.
-
-        Returns:
-            pd.DataFrame: A pandas DataFrame containing the formatted data.
-        """
-        if not rows:
-            return pd.DataFrame()
-            
-        tbl = pd.DataFrame.from_dict(rows)
-        tbl.rename(columns=lambda x: x.strip('"'), inplace=True)
-        tbl = self._assign_dtype(tbl)
-        tbl.rename(columns=lambda x: sbr_colmap[x]['kuerzel_de'] if x in sbr_colmap.keys() else x, inplace=True)
-        tbl.rename(columns={'x': 'Datum'}, inplace=True)
-
-        # Handle column conversions with error handling
-        station_id_columns = self._get_available_columns(tbl, 'station_id')
-        if station_id_columns:
-            station_id_name = station_id_columns[0]
-            try:
-                tbl[station_id_name] = tbl[station_id_name].apply(lambda x: x.strip('"') if pd.notna(x) else x)
-                tbl.rename(columns = {station_id_name: 'station_id'}, inplace = True)
-            except Exception as e:
-                logger.warning(f"Error processing station_id: {e}")
-        else:
-            station_id_names = " or ".join(self._STATION_ID_COLNAMES)
-            raise ValueError(
-                f"No columns named {station_id_names} found in SBR data. "
-                "Please check schema returned by api and update SBRMeteo accordingly."
-            )
-
-        datetime_columns = self._get_available_columns(tbl, 'datetime')
-        if datetime_columns:
-            datetime_name = datetime_columns[0]
-            try:
-                numeric_ts = pd.to_numeric(tbl[datetime_name], errors="coerce")
-                tbl[datetime_name] = (
-                    pd.to_datetime(numeric_ts, unit="s", errors="coerce")
-                    .dt.tz_localize("UTC") ##timestamp in html is in UTC!
-                    .dt.floor(self.freq)
-                )
-                tbl.rename(columns={datetime_name: "Datum"}, inplace=True)
-            except Exception as e:
-                logger.warning(f"Error converting Datum: {e}")
-        else:
-            datum_names = " or ".join(self._DATUM_COLNAMES)
-            raise ValueError(
-                f"No columns named {datum_names} found in SBR data. "
-                "Please check schema returned by api and update SBRMeteo accordingly."
-            )
- 
-        create_time_column = self._get_available_columns(tbl, 'create_time')
-        if create_time_column:
-            create_time_name = create_time_column[0]
-            try:
-                numeric_ct = pd.to_numeric(tbl[create_time_name], errors="coerce")
-                tbl[create_time_name] = (
-                    pd.to_datetime(numeric_ct, unit="s", errors="coerce")
-                    .dt.tz_localize("UTC")
-                )
-                tbl.rename(columns={create_time_name: "create_time"}, inplace=True)
-            except Exception as e:
-                logger.warning(f"Error converting create_time: {e}")
-        else:
-            created_names = " or ".join(self._CREATED_COLNAMES)
-            logger.warning(f"No columns named {created_names} found in SBR data.")
-
-        try:
-            if 'rainStart' in tbl.columns:
-                tbl['rainStart'] = tbl['rainStart'].apply(lambda x: x.strip('"') if pd.notna(x) else x)
-                tbl['rainStart'] = pd.to_datetime(tbl['rainStart'], format='%Y-%m-%d %H', errors='coerce')
-                tbl['rainStart'] = tbl['rainStart'].dt.tz_localize(tz = _RETURN_TIMEZONE).dt.tz_convert('UTC')
-        except Exception as e:
-            logger.warning(f"Error converting rainStart: {e}")
-
-        return tbl
-
+    def _get_formatted_tbl(self, rows: list[dict]) -> pd.DataFrame:
+        """Validate source fields before mapping supported numeric measurements."""
+        tbl = pd.DataFrame(rows)
+        if tbl.empty:
+            return tbl
+        station_col = next((c for c in self._STATION_ID_COLNAMES if c in tbl), None)
+        date_col = next((c for c in ["x", *self._DATUM_COLNAMES] if c in tbl), None)
+        if station_col is None or date_col is None:
+            raise ValueError("Missing station ID or measurement timestamp")
+        if tbl[station_col].isna().any():
+            raise ValueError("Missing station ID")
+        result = pd.DataFrame({"station_id": tbl[station_col].astype("str")})
+        timestamps = pd.to_numeric(tbl[date_col], errors="raise")
+        if timestamps.isna().any() or tbl[date_col].map(lambda v: isinstance(v, bool)).any():
+            raise ValueError("Invalid measurement timestamp")
+        result["Datum"] = pd.to_datetime(
+            timestamps, unit="s", utc=True, errors="raise"
+        ).dt.as_unit("ns")
+        for column in tbl:
+            label = sbr_colmap.get(column, {}).get("kuerzel_de", column)
+            if label not in SBR_RENAME or label == "Datum":
+                continue
+            if label in result:
+                raise ValueError(f"Multiple source fields map to {label}")
+            values = tbl[column].replace({"null": None, "NULL": None})
+            if values.map(lambda v: isinstance(v, bool)).any():
+                raise ValueError(f"Boolean value in numeric measurement {column}")
+            result[label] = pd.to_numeric(values, errors="raise").astype("float64")
+        return result
 
 

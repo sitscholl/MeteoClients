@@ -189,7 +189,7 @@ def test_transform_preserves_both_dst_occurrences_and_sorts():
         pd.Timestamp("2026-10-25T00:30:00Z"),
         pd.Timestamp("2026-10-25T01:30:00Z"),
     ]
-    assert list(result["VALUE"]) == [1.0, 2.0]
+    assert list(result["value"]) == [1.0, 2.0]
 
 
 @pytest.mark.parametrize("second_value", [2.0, 3.0])
@@ -199,7 +199,7 @@ def test_transform_preserves_identical_and_conflicting_duplicates(second_value):
            "station_id": "123", "sensor": "LT"}
     result = provider._transform(pd.DataFrame([row, row | {"VALUE": second_value}]), ZoneInfo("UTC"))
     assert len(result) == 2
-    assert sorted(result["VALUE"]) == sorted([2.0, second_value])
+    assert sorted(result["value"]) == sorted([2.0, second_value])
     assert result.iloc[0]["datetime"] == pd.Timestamp("2026-01-01T00:00:00Z")
 
 
@@ -373,3 +373,4 @@ def test_example_can_be_imported_without_fetching():
     import runpy
     namespace = runpy.run_path("scripts/fetch_open_meteo.py")
     assert inspect.iscoroutinefunction(namespace["main"])
+

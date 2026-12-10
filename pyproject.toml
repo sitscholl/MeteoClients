@@ -22,3 +22,7 @@ build-backend = "hatchling.build"
 dev = [
     "pytest>=9.2.0",
 ]
+
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/meteo_client"]
