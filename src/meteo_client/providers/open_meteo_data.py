@@ -371,5 +371,5 @@ class OpenMeteoProvider(MeteoProvider):
             return None
         raw_data = raw_data.copy()
         raw_data["datetime"] = self._parse_dates(raw_data["DATE"]).dt.tz_convert(target_timezone)
-        raw_data = raw_data.rename({'VALUE': 'value'}).drop(columns=['DATE'])
+        raw_data = raw_data.rename(columns = {'VALUE': 'value'}).drop(columns=['DATE'])
         return raw_data.sort_values(["datetime", "station_id"]).reset_index(drop=True)
