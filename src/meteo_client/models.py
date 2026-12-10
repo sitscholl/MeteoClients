@@ -4,6 +4,7 @@ from typing import Annotated, Literal, Self
 
 import pandas as pd
 import pandera.pandas as pa
+from pandera.engines.pandas_engine import DateTime
 from pydantic import (
     BaseModel,
     BeforeValidator,
@@ -58,6 +59,10 @@ class StationInfo(BaseModel):
 
 
 class MeteoRequest(BaseModel):
+    """Requested output; sensors=None means all available measurements.
+
+    Providers may fetch additional measurements and filter locally.
+    """
     model_config = ConfigDict(
         extra="forbid",
     )
@@ -84,29 +89,37 @@ class RequestIssue:
     code: str   # "no_data", "timeout", "http_error", ...
     message: str
     station_id: str
-    sensor: str
+    sensor: str | None
     start: datetime
     end: datetime
     status_code: int | None = None
 
 def is_timezone_aware(s) -> bool:
-    if s.empty:
-        return True
     if not pd.api.types.is_datetime64_any_dtype(s):
         return False
     return getattr(s.dt, "tz", None) is not None
 
 output_data_schema = pa.DataFrameSchema(
     columns={
-        "datetime": pa.Column(pd.DatetimeTZDtype, nullable=False),
+        "datetime": pa.Column(DateTime(time_zone_agnostic=True), checks=pa.Check(is_timezone_aware), nullable=False),
         "station_id": pa.Column(str, coerce=True, nullable=False),
         "sensor": pa.Column(str, nullable=False, required=True),
-        "value": pa.Column(float, nullable = True, required = True, coerce = True)
+        "value": pa.Column(float, checks=pa.Check(lambda s: ~s.isin([float("inf"), float("-inf")])), nullable=True, coerce=True)
     },
     index = pa.Index(int),
-    # unique = ['datetime', 'station_id'],
-    strict = False
+    # Preserve duplicates; providers may return conflicting observations.
+    strict = True
 )
+
+def empty_output_data(timezone: tzinfo) -> pd.DataFrame:
+    """Construct an empty result with the same dtypes as populated results."""
+    return pd.DataFrame({
+        "datetime": pd.Series(dtype=pd.DatetimeTZDtype(unit="ns", tz=timezone)),
+        "station_id": pd.Series(dtype="str"),
+        "sensor": pd.Series(dtype="str"),
+        "value": pd.Series(dtype="float64"),
+    })
+
 
 @dataclass
 class MeteoResponse:

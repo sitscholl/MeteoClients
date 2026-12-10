@@ -13,6 +13,7 @@ from ..models import (
     RequestIssue,
     StationInfo,
     output_data_schema,
+    empty_output_data,
 )
 from ..utils import split_dates
 from .base import MeteoProvider
@@ -321,7 +322,7 @@ class OpenMeteoProvider(MeteoProvider):
                 target_timezone=request.tz,
             )
         else:
-            prepared_data = output_data_schema.example(size=0)
+            prepared_data = empty_output_data(request.tz)
 
         n_total = len(raw_responses)
         n_failed = sum(
@@ -370,6 +371,7 @@ class OpenMeteoProvider(MeteoProvider):
         if raw_data is None:
             return None
         raw_data = raw_data.copy()
-        raw_data["datetime"] = self._parse_dates(raw_data["DATE"]).dt.tz_convert(target_timezone)
+        raw_data["datetime"] = self._parse_dates(raw_data["DATE"]).dt.tz_convert(target_timezone).dt.as_unit("ns")
         raw_data = raw_data.rename(columns = {'VALUE': 'value'}).drop(columns=['DATE'])
-        return raw_data.sort_values(["datetime", "station_id"]).reset_index(drop=True)
+        return output_data_schema.validate(raw_data[["datetime", "station_id", "sensor", "value"]].sort_values(["datetime", "station_id"]).reset_index(drop=True))
+
