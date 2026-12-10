@@ -127,3 +127,78 @@ def test_transform_preserves_timestamps_and_duplicates():
     assert len(result) == 4
     assert result.datetime.iloc[0] == pd.Timestamp(START) + pd.Timedelta(seconds=1)
 
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+def test_sso_login_flow(monkeypatch, accepted):
+    from urllib.parse import parse_qs
+
+    def handler(request):
+        if request.url.host == "www3.beratungsring.org":
+            if "weather_session=ok" in request.headers.get("cookie", ""):
+                return httpx.Response(200, text=html([observation()]))
+            return httpx.Response(302, headers={"location": "https://login.beratungsring.org/sso/ticket"})
+        if request.url.path == "/sso/ticket":
+            return httpx.Response(302, headers={"location": "/login", "set-cookie": "sso_session=ok; Path=/"})
+        if request.url.path == "/login":
+            return httpx.Response(200, text=(
+                '<form action="/auth/login" method="post">'
+                '<input type="hidden" name="csrf_token" value="test-csrf">'
+                '<input type="hidden" name="u[send]" value="1"></form>'
+            ))
+        assert request.url.path == "/auth/login"
+        assert "sso_session=ok" in request.headers["cookie"]
+        fields = parse_qs(request.content.decode())
+        assert fields["csrf_token"] == ["test-csrf"]
+        assert fields["u[send]"] == ["1"]
+        assert fields["username"] == ["user"]
+        assert fields["password"] == ["password"]
+        if not accepted:
+            return httpx.Response(302, headers={"location": "/login"})
+        return httpx.Response(302, headers={
+            "location": "https://www3.beratungsring.org/wetterstationen-custom",
+            "set-cookie": "weather_session=ok; Domain=.beratungsring.org; Path=/",
+        })
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "meteo_client.providers.beratungsring.httpx.AsyncClient",
+        lambda **kw: original_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    async def run():
+        provider = SBRMeteo("user", "password", sleep_time=0)
+        if not accepted:
+            with pytest.raises(ValueError, match="login failed"):
+                await provider.__aenter__()
+            assert provider._client is None
+            return
+        async with provider:
+            result = await provider.get_data(["3"], START, END)
+            assert result.requests_failed == 0
+            assert not result.data.empty
+    asyncio.run(run())
+
+
+def test_weather_redirect_to_login_reports_authentication_failure():
+    def handler(request):
+        if request.url.host == "www3.beratungsring.org":
+            return httpx.Response(302, headers={"location": "https://login.beratungsring.org/login"})
+        return httpx.Response(200, text="<form>Login</form>")
+    result = fetch(handler)
+    assert result.requests_failed == 1
+    assert result.issues[0].code == "authentication_error"
+
+
+def test_missing_csrf_token_rejects_login_without_posting():
+    async def run():
+        def handler(request):
+            assert request.method == "GET"
+            if request.url.host == "www3.beratungsring.org":
+                return httpx.Response(302, headers={"location": "https://login.beratungsring.org/login"})
+            return httpx.Response(200, text='<form action="/auth/login"></form>')
+        provider = SBRMeteo("user", "password")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider._client = client
+            with pytest.raises(ValueError, match="CSRF"):
+                await provider._authenticate()
+    asyncio.run(run())

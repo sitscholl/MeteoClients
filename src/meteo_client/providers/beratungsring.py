@@ -4,6 +4,7 @@ import json
 import logging
 import re
 from datetime import tzinfo
+from html.parser import HTMLParser
 from itertools import product
 from importlib.resources import files
 from typing import ClassVar
@@ -48,6 +49,31 @@ SBR_RENAME = {
         "BMp": "millsperiode_start",
 }
 
+class _SSOLoginForm(HTMLParser):
+    """Read hidden fields only from the known SBR authentication form."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_login_form = False
+        self.found = False
+        self.fields = {}
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "form":
+            self.in_login_form = attrs.get("action") in {
+                "/auth/login", "https://login.beratungsring.org/auth/login"
+            }
+            self.found |= self.in_login_form
+        elif tag == "input" and self.in_login_form:
+            if attrs.get("type", "").lower() == "hidden" and attrs.get("name"):
+                self.fields[attrs["name"]] = attrs.get("value", "")
+
+    def handle_endtag(self, tag):
+        if tag == "form":
+            self.in_login_form = False
+
+
 class SBRMeteo(MeteoProvider):
     """
     A class to interact with the SBR (Beratungsring) website for retrieving weather station data.
@@ -55,7 +81,7 @@ class SBRMeteo(MeteoProvider):
     """
 
     base_url = "https://www3.beratungsring.org"
-    login_url = base_url + "/mein-sbr/login"
+    login_url = "https://login.beratungsring.org/auth/login"
     timeseries_url = base_url + "/wetterstationen-custom"
     user_agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 
@@ -118,7 +144,7 @@ class SBRMeteo(MeteoProvider):
     async def __aenter__(self):
         """Start httpx client that is reused across requests"""
         logger.debug("Opening Beratungsring session")
-        self._client = httpx.AsyncClient(timeout = self.timeout)
+        self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=True)
         try:
             await self._authenticate()
         except BaseException:
@@ -135,44 +161,39 @@ class SBRMeteo(MeteoProvider):
             self._client = None
 
     async def _authenticate(self):
-        """
-        Log in to SBR website
-        """
-
+        """Start the weather SSO flow and submit its CSRF-protected login form."""
         if self._client is None:
-            raise ValueError("Initialize client before requesting trying to authenticate")
-
-        login_payload = {
-            "ajaxform": "84",
-            "login": "84",
-            "path": "",
-            "username": self.username,
-            "password": self.password,
-            "remember": "1"
-        }
-
-        # Headers (some websites require headers to mimic a browser request)
-        login_headers = {
-            "User-Agent": self.user_agent,
-            "Referer": self.login_url,
-            "Origin": "https://www3.beratungsring.org"
-        }
-
-        # Send the POST request with form data
-        login_response = await self._client.post(
-            self.login_url,
-            data=login_payload,
-            headers=login_headers,
-            follow_redirects=True,
-            timeout=self.timeout,
+            raise ValueError("Initialize client before authenticating")
+        page = await self._client.get(
+            self.timeseries_url, headers={"User-Agent": self.user_agent},
+            follow_redirects=True, timeout=self.timeout,
         )
-        login_response.raise_for_status()
-
-        # Check if login was successful
-        if "Logindaten vergessen" in login_response.text:
-            raise ValueError("Login failed! Check your credentials.")
-        else:
-            logger.debug('Login successful!')
+        page.raise_for_status()
+        if page.url.host != "login.beratungsring.org" or page.url.path != "/login":
+            raise ValueError("SBR did not return the expected SSO login page")
+        form = _SSOLoginForm()
+        form.feed(page.text)
+        if not form.found or not form.fields.get("csrf_token"):
+            raise ValueError("SBR login form or CSRF token is missing")
+        payload = form.fields | {
+            "username": self.username, "password": self.password, "remember": "1",
+        }
+        result = await self._client.post(
+            self.login_url, data=payload,
+            headers={
+                "User-Agent": self.user_agent,
+                "Referer": str(page.url),
+                "Origin": "https://login.beratungsring.org",
+            },
+            follow_redirects=True, timeout=self.timeout,
+        )
+        result.raise_for_status()
+        if (
+            result.url.host != "www3.beratungsring.org"
+            or result.url.path.rstrip("/") != "/wetterstationen-custom"
+        ):
+            raise ValueError("SBR login failed: did not return to the weather page")
+        logger.debug("SBR SSO login successful")
 
     def _get_available_columns(self, tbl, type):
         if type == 'datetime':
@@ -247,10 +268,16 @@ class SBRMeteo(MeteoProvider):
             response = await self._client.get(
                 self.timeseries_url,
                 params=data_params,
+                follow_redirects=True,
                 headers=data_headers,
                 timeout=self.timeout,
             )
             response.raise_for_status()
+            if response.url.host == "login.beratungsring.org":
+                return issue_result(
+                    "error", "authentication_error",
+                    "SBR redirected the weather request to login; authenticate again.",
+                )
             
             try:
                 rows = self._extract_data_from_text(response.text)
@@ -417,5 +444,6 @@ class SBRMeteo(MeteoProvider):
                 raise ValueError(f"Boolean value in numeric measurement {column}")
             result[label] = pd.to_numeric(values, errors="raise").astype("float64")
         return result
+
 
 
