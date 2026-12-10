@@ -119,4 +119,4 @@ class MeteoResponse:
     requests_failed: int
 
     def __post_init__(self):
-        output_data_schema.validate(self.data)
+        self.data = output_data_schema.validate(self.data)
