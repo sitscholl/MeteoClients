@@ -217,3 +217,90 @@ def test_frequency_rejects_nonstandard_sensor_names(sensor):
     provider = SBRProvider("user", "password")
     with pytest.raises(ValueError, match="Unknown sensor"):
         provider.freq(sensor)
+
+
+def test_shared_cookies_rotate_across_providers(monkeypatch):
+    from http.cookiejar import CookieJar
+
+    jar = CookieJar()
+    httpx.Cookies(jar).set("weather_session", "original", domain="www3.beratungsring.org")
+    seen = []
+
+    def handler(request):
+        assert request.method == "GET"
+        seen.append(request.headers.get("cookie", ""))
+        return httpx.Response(200, text=html([observation()]), headers={
+            "set-cookie": "weather_session=rotated; Path=/; Secure",
+        })
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "meteo_client.providers.beratungsring.httpx.AsyncClient",
+        lambda **kw: original_client(transport=httpx.MockTransport(handler), **kw),
+    )
+
+    async def run():
+        for _ in range(2):
+            provider = SBRProvider(cookies=jar, sleep_time=0)
+            async with provider:
+                result = await provider.get_data(["3"], START, END)
+                assert result.requests_failed == 0
+            assert provider._client is None
+        assert "weather_session=original" in seen[0]
+        assert all("weather_session=rotated" in cookie for cookie in seen[1:])
+        assert httpx.Cookies(jar).get("weather_session") == "rotated"
+
+    asyncio.run(run())
+
+
+def test_cookie_only_expired_session_never_posts(monkeypatch):
+    def handler(request):
+        assert request.method == "GET"
+        if request.url.host == "www3.beratungsring.org":
+            return httpx.Response(302, headers={
+                "location": "https://login.beratungsring.org/login",
+            })
+        return httpx.Response(200)
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "meteo_client.providers.beratungsring.httpx.AsyncClient",
+        lambda **kw: original_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    provider = SBRProvider(cookies=httpx.Cookies())
+    with pytest.raises(ValueError, match="cookies are missing, expired or rejected"):
+        asyncio.run(provider.__aenter__())
+    assert provider._client is None
+
+
+def test_device_limit_error_is_explicit(monkeypatch):
+    def handler(request):
+        if request.url.host == "www3.beratungsring.org":
+            return httpx.Response(302, headers={
+                "location": "https://login.beratungsring.org/login",
+            })
+        if request.method == "POST":
+            return httpx.Response(302, headers={
+                "location": "/login?error_type=device_limit_reached&username=private",
+            })
+        return httpx.Response(200, text=(
+            '<form action="/auth/login">'
+            '<input type="hidden" name="csrf_token" value="token"></form>'
+        ))
+
+    original_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        "meteo_client.providers.beratungsring.httpx.AsyncClient",
+        lambda **kw: original_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    provider = SBRProvider("user", "password")
+    with pytest.raises(ValueError, match="device_limit_reached") as error:
+        asyncio.run(provider.__aenter__())
+    assert "private" not in str(error.value)
+    assert provider._client is None
+
+
+@pytest.mark.parametrize("kwargs", [{"username": "user"}, {"password": "password"}])
+def test_credentials_must_be_paired(kwargs):
+    with pytest.raises(ValueError, match="both username and password"):
+        SBRProvider(**kwargs)

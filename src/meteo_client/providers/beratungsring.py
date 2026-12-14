@@ -5,6 +5,7 @@ import logging
 import re
 from datetime import tzinfo
 from html.parser import HTMLParser
+from http.cookiejar import CookieJar
 from importlib.resources import files
 from itertools import product
 from typing import ClassVar
@@ -94,13 +95,23 @@ class SBRProvider(MeteoProvider):
 
     def __init__(
         self, 
-        username: str, 
-        password: str,
+        username: str | None = None,
+        password: str | None = None,
         chunk_size_days: int = 7, 
         timeout: int = 60, 
         max_concurrent_requests: int = 5,
         sleep_time: int = 1,
+        *,
+        cookies: httpx.Cookies | CookieJar | None = None,
         ):
+        """Reuse a caller-owned cookie jar; omit credentials for cookie-only access.
+
+        Cookies are updated in place, including rotations and deletions. Reuse the
+        jar across sequential providers or save it explicitly between processes.
+        """
+        if (username is None) != (password is None):
+            raise ValueError("Provide both username and password, or neither")
+        self.cookies = cookies if isinstance(cookies, httpx.Cookies) else httpx.Cookies(cookies)
         
         self.username = username
         self.password = password
@@ -147,7 +158,10 @@ class SBRProvider(MeteoProvider):
     async def __aenter__(self):
         """Start httpx client that is reused across requests"""
         logger.debug("Opening Beratungsring session")
+        if self._client is not None:
+            raise ValueError("Beratungsring session is already open")
         self._client = httpx.AsyncClient(timeout=self.timeout, follow_redirects=True)
+        self._client.cookies = self.cookies.jar
         try:
             await self._authenticate()
         except BaseException:
@@ -157,7 +171,7 @@ class SBRProvider(MeteoProvider):
         return self
 
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        """Start httpx client that is reused across requests"""
+        """Close connections while retaining authentication cookies."""
         logger.debug("Closing Beratungsring session")
         if self._client is not None:
             await self._client.aclose()
@@ -172,8 +186,17 @@ class SBRProvider(MeteoProvider):
             follow_redirects=True, timeout=self.timeout,
         )
         page.raise_for_status()
+        if self._is_weather_page(page):
+            logger.debug("Reusing SBR authenticated session")
+            return
+        self._raise_login_error(page)
         if page.url.host != "login.beratungsring.org" or page.url.path != "/login":
             raise ValueError("SBR did not return the expected SSO login page")
+        if self.username is None:
+            raise ValueError(
+                "SBR cookies are missing, expired or rejected; supply valid cookies "
+                "or both username and password to log in."
+            )
         form = _SSOLoginForm()
         form.feed(page.text)
         if not form.found or not form.fields.get("csrf_token"):
@@ -191,12 +214,29 @@ class SBRProvider(MeteoProvider):
             follow_redirects=True, timeout=self.timeout,
         )
         result.raise_for_status()
-        if (
-            result.url.host != "www3.beratungsring.org"
-            or result.url.path.rstrip("/") != "/wetterstationen-custom"
-        ):
+        self._raise_login_error(result)
+        if not self._is_weather_page(result):
             raise ValueError("SBR login failed: did not return to the weather page")
         logger.debug("SBR SSO login successful")
+
+    @staticmethod
+    def _is_weather_page(response: httpx.Response) -> bool:
+        return (
+            response.url.scheme == "https"
+            and response.url.host == "www3.beratungsring.org"
+            and response.url.path.rstrip("/") == "/wetterstationen-custom"
+        )
+
+    @staticmethod
+    def _raise_login_error(response: httpx.Response):
+        if (
+            response.url.host == "login.beratungsring.org"
+            and response.url.params.get("error_type") == "device_limit_reached"
+        ):
+            raise ValueError(
+                "SBR login failed: device_limit_reached. Reuse an existing "
+                "authenticated cookie jar or manage registered devices with Beratungsring."
+            )
 
     def _get_available_columns(self, tbl, type):
         if type == 'datetime':

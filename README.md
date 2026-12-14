@@ -65,3 +65,42 @@ upstream page changes. JavaScript is never executed.
 
 The example `scripts/fetch_beratungsring.py` reads credentials from
 `SBR_USERNAME` and `SBR_PASSWORD`.
+
+## Beratungsring authentication cookies
+
+Each provider retains its cookies when its context closes. To reuse authentication
+across sequential provider instances, pass the same `httpx.Cookies` or standard
+library `CookieJar` as `cookies=`. The jar is updated in place, including cookie
+rotation and deletion. Keep a single provider context open for a batch of stations;
+do not share a jar concurrently between workers.
+
+For cookies exported from your own browser in Netscape cookies.txt format:
+
+```python
+from http.cookiejar import MozillaCookieJar
+from meteo_client.providers.beratungsring import SBRProvider
+
+cookies = MozillaCookieJar("path/outside/repository/sbr-cookies.txt")
+cookies.load(ignore_discard=True)  # expired cookies are not loaded
+
+async with SBRProvider(cookies=cookies) as provider:
+    response = await provider.get_data(["3", "4"], start, end)
+
+cookies.save(ignore_discard=True)  # explicitly preserve updated session cookies
+```
+
+Include the relevant Beratungsring cookies for both `www3.beratungsring.org` and
+`login.beratungsring.org`, preserving their original domains, paths, secure flags
+and expiry. Do not flatten them into a name/value dictionary. Cookie files grant
+account access: store them privately outside the repository and do not log them.
+
+Credentials are optional. Without them, a redirect to login raises an error and
+never submits a password login. With `username=` and `password=`, the provider
+tries the cookies first and falls back to the existing login flow if necessary.
+A successful password login populates the same jar for later reuse. No cookies
+are automatically read from your browser or written to disk.
+
+Browser cookies may allow the server to recognize an existing session/device,
+but this depends on Beratungsring's server-side checks; sharing cookies does not
+guarantee device recognition or prevent expiration/revocation. Device-limit
+rejections are reported explicitly as `device_limit_reached`.
