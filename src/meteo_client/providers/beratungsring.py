@@ -74,7 +74,7 @@ class _SSOLoginForm(HTMLParser):
             self.in_login_form = False
 
 
-class SBRMeteo(MeteoProvider):
+class SBRProvider(MeteoProvider):
     """
     A class to interact with the SBR (Beratungsring) website for retrieving weather station data.
     Handles login, session management, and data extraction.

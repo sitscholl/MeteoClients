@@ -8,7 +8,7 @@ import httpx
 import pandas as pd
 import pytest
 
-from meteo_client.providers.beratungsring import SBRMeteo
+from meteo_client.providers.beratungsring import SBRProvider
 
 START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 END = datetime(2026, 1, 2, tzinfo=timezone.utc)
@@ -25,7 +25,7 @@ def observation(**changes):
 
 def fetch(handler, sensors=None):
     async def run():
-        provider = SBRMeteo("user", "password", sleep_time=0)
+        provider = SBRProvider("user", "password", sleep_time=0)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             provider._client = client
             return await provider.get_data(["3"], START, END, sensors=sensors)
@@ -34,7 +34,7 @@ def fetch(handler, sensors=None):
 
 def test_bundled_metadata_independent_of_working_directory(monkeypatch):
     monkeypatch.chdir(Path.cwd().parent)
-    provider = SBRMeteo("user", "password")
+    provider = SBRProvider("user", "password")
     station = asyncio.run(provider.get_station_info("3"))
     assert station.id == "3"
     assert station.provider == "Beratungsring"
@@ -87,7 +87,7 @@ def test_http_error_preserves_context():
 
 
 def test_parser_handles_punctuation_and_rejects_non_json():
-    provider = SBRMeteo("user", "password")
+    provider = SBRProvider("user", "password")
     assert provider._extract_data_from_text(html([observation()])) == [observation()]
     with pytest.raises(ValueError):
         provider._extract_data_from_text("let dataSetOnLoad = prepareDataset([[alert(1)]]);")
@@ -95,7 +95,7 @@ def test_parser_handles_punctuation_and_rejects_non_json():
 
 @pytest.mark.parametrize("failure", [ValueError("login failed"), asyncio.CancelledError()])
 def test_login_failure_closes_client(monkeypatch, failure):
-    provider = SBRMeteo("user", "password")
+    provider = SBRProvider("user", "password")
     client = AsyncMock()
     monkeypatch.setattr("meteo_client.providers.beratungsring.httpx.AsyncClient", lambda **kw: client)
     monkeypatch.setattr(provider, "_authenticate", AsyncMock(side_effect=failure))
@@ -107,7 +107,7 @@ def test_login_failure_closes_client(monkeypatch, failure):
 
 def test_invalid_chunk_preserves_other_station_data():
     async def run():
-        provider = SBRMeteo("user", "password", sleep_time=0)
+        provider = SBRProvider("user", "password", sleep_time=0)
         def handler(request):
             station_id = request.url.params["web_page"].split("/")[-1]
             row = observation(stationId=station_id, mg4=2.5 if station_id == "3" else "bad")
@@ -121,7 +121,7 @@ def test_invalid_chunk_preserves_other_station_data():
 
 
 def test_transform_preserves_timestamps_and_duplicates():
-    provider = SBRMeteo("user", "password")
+    provider = SBRProvider("user", "password")
     raw = provider._get_formatted_tbl([observation(x=START.timestamp() + 1)] * 2)
     result = provider._transform(raw, timezone.utc)
     assert len(result) == 4
@@ -166,7 +166,7 @@ def test_sso_login_flow(monkeypatch, accepted):
         lambda **kw: original_client(transport=httpx.MockTransport(handler), **kw),
     )
     async def run():
-        provider = SBRMeteo("user", "password", sleep_time=0)
+        provider = SBRProvider("user", "password", sleep_time=0)
         if not accepted:
             with pytest.raises(ValueError, match="login failed"):
                 await provider.__aenter__()
@@ -196,7 +196,7 @@ def test_missing_csrf_token_rejects_login_without_posting():
             if request.url.host == "www3.beratungsring.org":
                 return httpx.Response(302, headers={"location": "https://login.beratungsring.org/login"})
             return httpx.Response(200, text='<form action="/auth/login"></form>')
-        provider = SBRMeteo("user", "password")
+        provider = SBRProvider("user", "password")
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             provider._client = client
             with pytest.raises(ValueError, match="CSRF"):
