@@ -12,8 +12,8 @@ from ..models import (
     MeteoResponse,
     RequestIssue,
     StationInfo,
-    output_data_schema,
     empty_output_data,
+    output_data_schema,
 )
 from ..utils import split_dates
 from .base import MeteoProvider
@@ -23,6 +23,25 @@ logger = logging.getLogger(__name__)
 
 _RETURN_TIMEZONE = ZoneInfo('Europe/Rome')
 _REQUEST_FREQ = "5min"
+_OPEN_METEO_RENAME = {
+    "LT": "tair_2m",
+    "LF": "relative_humidity",
+    "N": "precipitation",
+    "WG": "wind_speed",
+    "WR": "wind_direction",
+    "WG.BOE": "wind_gust",
+    "LD.RED": "air_pressure",
+    "SD": "sun_duration",
+    "GS": "solar_radiation",
+    "HS": "snow_height",
+    "W": "water_level",
+    "Q": "discharge",
+}
+
+# Translate public sensor names only at the API boundary.
+_OPEN_METEO_SENSOR_CODES = {
+    name: code for code, name in _OPEN_METEO_RENAME.items()
+}
 
 ###Sensor description for OpenMeteoProvider
 # LT = Lufttemperatur in °C
@@ -39,6 +58,7 @@ _REQUEST_FREQ = "5min"
 # Q = Durchfluss in m³/s
 
 class OpenMeteoProvider(MeteoProvider):
+    """Use standardized sensor names in metadata, requests, data, and issues."""
 
     base_url = "https://geoservices.buergernetz.bz.it/services/meteo/v1"
     sensors_url = base_url + "/sensors"
@@ -63,6 +83,7 @@ class OpenMeteoProvider(MeteoProvider):
         self.sleep_time = sleep_time
 
         self.station_info = None
+        self._station_catalog = None
         self._station_info_lock = asyncio.Lock()
 
         self._client = None
@@ -96,79 +117,80 @@ class OpenMeteoProvider(MeteoProvider):
     def inclusive(self):
         return "both"
         
+    async def _load_station_catalog(self):
+        """Load station properties without sensor requests; caller holds the lock."""
+        if self._station_catalog is not None:
+            return
+        if self._client is None:
+            raise ValueError("Initialize client before querying station info")
+        response = await self._client.get(self.stations_url, timeout=self.timeout)
+        response.raise_for_status()
+        features = response.json()["features"]
+        if not features:
+            raise ValueError("Error retrieving station info. Response data contains no features")
+        self._station_catalog = {
+            str(feature["properties"]["SCODE"]): feature["properties"]
+            for feature in features
+        }
+
     async def get_station_info(self, station_id: str | None = None) -> dict[str, StationInfo] | StationInfo:
-        """Return all stations, or one station; raise KeyError for an unknown ID."""
-        if self.station_info is not None:
-            if station_id is not None:
-                return self.station_info[station_id]
-            return self.station_info
-
+        """Return complete metadata for one station, or explicitly load all stations."""
         async with self._station_info_lock:
-
-            if self.station_info is not None:
-                if station_id is not None:
-                    return self.station_info[station_id]
-                return self.station_info
-
-            if self._client is None:
-                raise ValueError("Initialize client before querying station info")
-
-            response = await self._client.get(
-                    self.stations_url, 
-                    timeout=self.timeout
-                )
-            response.raise_for_status()
-
-            response_data = response.json()
-
-            if len(response_data['features']) == 0:
-                raise ValueError("Error retrieving station info. Response data contains no features")
-
-            info_dict = {}
-            for i in response_data['features']:
-                station_props = i['properties']
-                current_id = str(station_props['SCODE'])
-
-                ##Get list of sensors for station
-                sensors_response = await self._client.get(
-                        self.sensors_url, params = {"station_code": current_id},
-                        timeout=self.timeout
-                    )
-                sensors_response.raise_for_status()
-                station_sensors = {str(i['TYPE']) for i in sensors_response.json()}
-
-                station_info = StationInfo(
-                    id = current_id,
-                    provider = self.name(),
-                    x = station_props.get('LONG'),
-                    y = station_props.get('LAT'),
-                    elevation = station_props.get('ALT'),
-                    name = station_props.get('NAME_D'),
-                    sensors = station_sensors,                    
-                )
-
-                info_dict[current_id] = station_info
-
-            self.station_info = info_dict
-
-            if station_id is not None:
+            if station_id is not None and self.station_info is not None and station_id in self.station_info:
                 return self.station_info[station_id]
-            return self.station_info
+            # Allow an already populated metadata cache to serve offline callers.
+            if self.station_info is not None and self._station_catalog is None:
+                return self.station_info if station_id is None else self.station_info[station_id]
+
+            await self._load_station_catalog()
+            station_ids = list(self._station_catalog) if station_id is None else [station_id]
+            if station_id is not None and station_id not in self._station_catalog:
+                raise KeyError(station_id)
+            if self.station_info is None:
+                self.station_info = {}
+            for current_id in station_ids:
+                if current_id in self.station_info:
+                    continue
+                station_props = self._station_catalog[current_id]
+                sensors_response = await self._client.get(
+                    self.sensors_url, params={"station_code": current_id},
+                    timeout=self.timeout,
+                )
+                sensors_response.raise_for_status()
+                sensor_codes = {str(item["TYPE"]) for item in sensors_response.json()}
+                unknown_codes = sensor_codes - _OPEN_METEO_RENAME.keys()
+                if unknown_codes:
+                    logger.debug(
+                        "Ignoring unsupported sensor codes for station %s: %s",
+                        current_id, sorted(unknown_codes),
+                    )
+                self.station_info[current_id] = StationInfo(
+                    id=current_id,
+                    provider=self.name(),
+                    x=station_props.get("LONG"),
+                    y=station_props.get("LAT"),
+                    elevation=station_props.get("ALT"),
+                    name=station_props.get("NAME_D"),
+                    sensors={
+                        _OPEN_METEO_RENAME[code]
+                        for code in sensor_codes if code in _OPEN_METEO_RENAME
+                    },
+                )
+            return self.station_info if station_id is None else self.station_info[station_id]
 
     async def get_station_codes(self):
-        if self.station_info is not None:
-            return list(self.station_info.keys())
-        else:
-            info = await self.get_station_info()
-            return list(info.keys())
+        """List station IDs without fetching their sensor metadata."""
+        async with self._station_info_lock:
+            if self._station_catalog is None and self.station_info is not None:
+                return list(self.station_info)
+            await self._load_station_catalog()
+            return list(self._station_catalog)
 
     async def get_sensors(self):
-        if self.station_info is not None:
-            return {sensor for station in self.station_info.values() for sensor in station.sensors}
-        else:
-            info = await self.get_station_info()
-            return {sensor for station in info.values() for sensor in station.sensors}
-        
+        """List supported sensors across all stations, loading metadata as needed."""
+        info = await self.get_station_info()
+        return {sensor for station in info.values() for sensor in station.sensors}
+
     async def _create_request_task(
         self, station_id: str, date_range: tuple[datetime.datetime, datetime.datetime], sensor: str
         ) -> ChunkResult:
@@ -196,7 +218,7 @@ class OpenMeteoProvider(MeteoProvider):
         try:
             data_params = {
                 "station_code": station_id,
-                "sensor_code": sensor,
+                "sensor_code": _OPEN_METEO_SENSOR_CODES[sensor],
                 "date_from": query_start.strftime("%Y%m%d%H%M"),
                 "date_to": query_end.strftime("%Y%m%d%H%M")
             }
@@ -257,11 +279,17 @@ class OpenMeteoProvider(MeteoProvider):
         if len(invalid_station_ids) > 0:
             raise ValueError(f"Invalid station_ids {invalid_station_ids}. Choose from {available_station_ids}")
         
-        available_sensors = await self.get_sensors()
+        selected_stations = {
+            station_id: await self.get_station_info(station_id)
+            for station_id in dict.fromkeys(request.station_ids)
+        }
+        available_sensors = {
+            sensor for station in selected_stations.values() for sensor in station.sensors
+        }
         if request.sensors is not None:
-            invalid_sensors = [i for i in request.sensors if i not in available_sensors]
+            invalid_sensors = [i for i in request.sensors if i not in _OPEN_METEO_SENSOR_CODES]
             if len(invalid_sensors) > 0:
-                raise ValueError(f"Invalid sensors {invalid_sensors}. Choose from {available_sensors}")
+                raise ValueError(f"Invalid sensors {invalid_sensors}. Choose from {sorted(_OPEN_METEO_SENSOR_CODES)}")
             requested_sensors = request.sensors
         else:
             requested_sensors = available_sensors
@@ -291,7 +319,7 @@ class OpenMeteoProvider(MeteoProvider):
             if (station_id, sensor) in warned_combinations:
                 continue
             
-            station_info = await self.get_station_info(station_id)
+            station_info = selected_stations[station_id]
             if sensor not in station_info.sensors:
                 message = f"Sensor {sensor} not available for station {station_id}."
                 logger.warning(message)

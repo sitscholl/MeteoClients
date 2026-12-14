@@ -1,5 +1,6 @@
 import asyncio
 import inspect
+import logging
 from datetime import datetime, timezone
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
@@ -16,7 +17,7 @@ START = datetime(2026, 1, 1, tzinfo=timezone.utc)
 END = datetime(2026, 1, 2, tzinfo=timezone.utc)
 
 
-def station(code="123", sensors=("LT", "N")):
+def station(code="123", sensors=("tair_2m", "precipitation")):
     return StationInfo(id=code, provider="OpenMeteoData", x=11, y=46,
                        sensors=set(sensors))
 
@@ -26,7 +27,7 @@ def run_chunk(handler):
         provider = OpenMeteoProvider(sleep_time=0)
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
             provider._client = client
-            return await provider._create_request_task("123", (START, END), "LT")
+            return await provider._create_request_task("123", (START, END), "tair_2m")
     return asyncio.run(run())
 
 
@@ -42,7 +43,7 @@ def test_chunk_success_and_query_parameters():
     assert result.issues == []
     assert result.data.to_dict("records") == [{
         "DATE": "2026-01-01T01:00:00CET", "VALUE": 2.5,
-        "sensor": "LT", "station_id": "123",
+        "sensor": "tair_2m", "station_id": "123",
     }]
 
 
@@ -58,7 +59,7 @@ def test_chunk_payload_issues_preserve_context(payload, code, severity):
     issue, = result.issues
     assert (issue.code, issue.severity) == (code, severity)
     assert (issue.station_id, issue.sensor, issue.start, issue.end) == (
-        "123", "LT", START, END,
+        "123", "tair_2m", START, END,
     )
 
 
@@ -97,13 +98,13 @@ def test_chunk_does_not_swallow_bugs_or_cancellation(exception):
 def test_chunk_requires_initialized_client():
     provider = OpenMeteoProvider(sleep_time=0)
     with pytest.raises(ValueError, match="Initialize client"):
-        asyncio.run(provider._create_request_task("123", (START, END), "LT"))
+        asyncio.run(provider._create_request_task("123", (START, END), "tair_2m"))
 
 
 def test_cached_sensor_union():
     provider = OpenMeteoProvider()
-    provider.station_info = {"123": station(), "456": station("456", ("LF", "LT"))}
-    assert asyncio.run(provider.get_sensors()) == {"LT", "LF", "N"}
+    provider.station_info = {"123": station(), "456": station("456", ("relative_humidity", "tair_2m"))}
+    assert asyncio.run(provider.get_sensors()) == {"tair_2m", "relative_humidity", "precipitation"}
 
 
 @pytest.mark.parametrize("requested", [None, "123"])
@@ -135,17 +136,17 @@ def test_public_get_data_awaits_provider(monkeypatch):
     expected = object()
     mocked = AsyncMock(return_value=expected)
     monkeypatch.setattr(provider, "_get_data", mocked)
-    result = asyncio.run(provider.get_data(["123"], START, END, sensors=["LT"]))
+    result = asyncio.run(provider.get_data(["123"], START, END, sensors=["tair_2m"]))
     if inspect.iscoroutine(result):
         result.close()
     assert result is expected
     mocked.assert_awaited_once()
-    assert mocked.call_args.args[0].sensors == ["LT"]
+    assert mocked.call_args.args[0].sensors == ["tair_2m"]
 
 
 @pytest.mark.parametrize("outcome", ["success", "empty", "error", "mixed"])
 def test_get_data_returns_data_counts_and_flat_issues(outcome):
-    sensors = ["LT", "N", "LF"] if outcome == "mixed" else ["LT"]
+    sensors = ["tair_2m", "precipitation", "relative_humidity"] if outcome == "mixed" else ["tair_2m"]
 
     def handler(request):
         sensor = request.url.params["sensor_code"]
@@ -182,7 +183,7 @@ def test_transform_preserves_both_dst_occurrences_and_sorts():
     provider = OpenMeteoProvider()
     frame = pd.DataFrame({
         "DATE": ["2026-10-25T02:30:00CET", "2026-10-25T02:30:00CEST"],
-        "VALUE": [2.0, 1.0], "station_id": ["123", "123"], "sensor": ["LT", "LT"],
+        "VALUE": [2.0, 1.0], "station_id": ["123", "123"], "sensor": ["tair_2m", "tair_2m"],
     })
     result = provider._transform(frame, ZoneInfo("UTC"))
     assert list(result["datetime"]) == [
@@ -196,7 +197,7 @@ def test_transform_preserves_both_dst_occurrences_and_sorts():
 def test_transform_preserves_identical_and_conflicting_duplicates(second_value):
     provider = OpenMeteoProvider()
     row = {"DATE": "2026-01-01T01:00:00CET", "VALUE": 2.0,
-           "station_id": "123", "sensor": "LT"}
+           "station_id": "123", "sensor": "tair_2m"}
     result = provider._transform(pd.DataFrame([row, row | {"VALUE": second_value}]), ZoneInfo("UTC"))
     assert len(result) == 2
     assert sorted(result["value"]) == sorted([2.0, second_value])
@@ -213,12 +214,12 @@ def test_skipped_sensor_warning_is_returned_once():
     async def run():
         provider = OpenMeteoProvider(sleep_time=0, chunk_size_days=1)
         provider.station_info = {
-            "123": station(sensors=("LT",)),
-            "456": station("456", sensors=("N",)),
+            "123": station(sensors=("tair_2m",)),
+            "456": station("456", sensors=("precipitation",)),
         }
         request = MeteoRequest(
             station_ids=["123"], start=START,
-            end=datetime(2026, 1, 4, tzinfo=timezone.utc), sensors=["N"],
+            end=datetime(2026, 1, 4, tzinfo=timezone.utc), sensors=["precipitation"],
         )
         result = await provider._get_data(request)
         assert result.requests_total == 0
@@ -226,7 +227,7 @@ def test_skipped_sensor_warning_is_returned_once():
         assert result.data.empty
         issue, = result.issues
         assert issue.severity == "warning"
-        assert (issue.station_id, issue.sensor) == ("123", "N")
+        assert (issue.station_id, issue.sensor) == ("123", "precipitation")
     asyncio.run(run())
 
 
@@ -234,14 +235,14 @@ def test_skipped_sensor_warning_is_returned_once():
 def test_get_data_cleans_up_pending_requests(monkeypatch, cancel_parent):
     async def run():
         provider = OpenMeteoProvider(sleep_time=0)
-        provider.station_info = {"123": station(sensors=("LT", "N"))}
+        provider.station_info = {"123": station(sensors=("tair_2m", "precipitation"))}
         started = asyncio.Event()
         stopped = asyncio.Event()
         children = []
 
         async def fake_fetch(station_id, date_range, sensor):
             children.append(asyncio.current_task())
-            if sensor == "LT":
+            if sensor == "tair_2m":
                 await started.wait()
                 raise RuntimeError("unexpected failure")
             started.set()
@@ -262,7 +263,7 @@ def test_get_data_cleans_up_pending_requests(monkeypatch, cancel_parent):
         else:
             monkeypatch.setattr(provider, "_create_request_task", fake_fetch)
 
-        request = MeteoRequest(station_ids=["123"], start=START, end=END, sensors=["LT", "N"])
+        request = MeteoRequest(station_ids=["123"], start=START, end=END, sensors=["tair_2m", "precipitation"])
         parent = asyncio.create_task(provider._get_data(request))
         try:
             if cancel_parent:
@@ -283,7 +284,7 @@ def test_get_data_cleans_up_pending_requests(monkeypatch, cancel_parent):
 def test_requests_are_bounded_by_concurrency():
     async def run():
         provider = OpenMeteoProvider(sleep_time=0, max_concurrent_requests=2)
-        provider.station_info = {"123": station(sensors=("LT", "N", "LF"))}
+        provider.station_info = {"123": station(sensors=("tair_2m", "precipitation", "relative_humidity"))}
         active = 0
         peak = 0
 
@@ -353,7 +354,7 @@ def test_invalid_chunk_does_not_discard_successful_data():
         assert response.requests_total == 2
         assert response.requests_failed == 1
         assert response.requests_succeeded == 1
-        assert list(response.data["sensor"]) == ["LT"]
+        assert list(response.data["sensor"]) == ["tair_2m"]
         assert response.issues[0].code == "invalid_payload"
     asyncio.run(run())
 
@@ -374,3 +375,150 @@ def test_example_can_be_imported_without_fetching():
     namespace = runpy.run_path("scripts/fetch_open_meteo.py")
     assert inspect.iscoroutinefunction(namespace["main"])
 
+
+@pytest.mark.parametrize("sensors", [None, ["tair_2m"]])
+def test_standardized_names_from_metadata_through_public_request(sensors, caplog):
+    caplog.set_level(logging.DEBUG, logger="meteo_client.providers.open_meteo_data")
+    sent_codes = []
+
+    def handler(request):
+        if request.url.path.endswith("/stations"):
+            return httpx.Response(200, json={"features": [
+                {"properties": {"SCODE": "123", "LONG": 11, "LAT": 46}}
+            ]})
+        if request.url.path.endswith("/sensors"):
+            return httpx.Response(200, json=[
+                {"TYPE": "LT"}, {"TYPE": "WG.BOE"}, {"TYPE": "UNKNOWN"},
+            ])
+        code = request.url.params["sensor_code"]
+        sent_codes.append(code)
+        if code == "WG.BOE":
+            return httpx.Response(500)
+        assert code == "LT"
+        return httpx.Response(200, json=[
+            {"DATE": "2026-01-01T01:00:00CET", "VALUE": 2.5},
+        ])
+
+    async def run():
+        provider = OpenMeteoProvider(sleep_time=0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider._client = client
+            assert await provider.get_sensors() == {"tair_2m", "wind_gust"}
+            assert (await provider.get_station_info("123")).sensors == {"tair_2m", "wind_gust"}
+            response = await provider.get_data(["123"], START, END, sensors=sensors)
+        assert response.request.sensors == sensors
+        assert response.data["sensor"].tolist() == ["tair_2m"]
+        assert response.data["value"].tolist() == [2.5]
+        if sensors is None:
+            assert set(sent_codes) == {"LT", "WG.BOE"}
+            assert response.requests_total == 2
+            assert response.requests_failed == 1
+            issue, = response.issues
+            assert (issue.sensor, issue.code) == ("wind_gust", "http_error")
+        else:
+            assert sent_codes == ["LT"]
+            assert response.requests_total == 1
+            assert response.issues == []
+
+    asyncio.run(run())
+    assert "UNKNOWN" in caplog.text
+    assert "Ignoring unsupported sensor codes for station 123" in caplog.text
+
+
+@pytest.mark.parametrize("sensor", ["LT", "UNKNOWN"])
+def test_public_request_rejects_native_and_unknown_sensor_names(sensor):
+    async def run():
+        provider = OpenMeteoProvider(sleep_time=0)
+        provider.station_info = {"123": station()}
+        with pytest.raises(ValueError, match="Invalid sensors"):
+            await provider.get_data(["123"], START, END, sensors=[sensor])
+    asyncio.run(run())
+
+
+def test_station_with_only_unsupported_sensors_returns_empty_data(caplog):
+    caplog.set_level(logging.DEBUG, logger="meteo_client.providers.open_meteo_data")
+    def handler(request):
+        if request.url.path.endswith("/stations"):
+            return httpx.Response(200, json={"features": [
+                {"properties": {"SCODE": "123", "LONG": 11, "LAT": 46}}
+            ]})
+        assert request.url.path.endswith("/sensors")
+        return httpx.Response(200, json=[{"TYPE": "UNKNOWN"}])
+
+    async def run():
+        provider = OpenMeteoProvider(sleep_time=0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider._client = client
+            assert await provider.get_sensors() == set()
+            response = await provider.get_data(["123"], START, END)
+        assert response.data.empty
+        assert response.requests_total == 0
+        assert response.issues == []
+    asyncio.run(run())
+    assert "UNKNOWN" in caplog.text
+
+
+@pytest.mark.parametrize("sensors", [None, ["tair_2m"]])
+def test_data_fetch_loads_only_selected_station_metadata_and_reuses_cache(sensors, caplog):
+    calls = []
+
+    def handler(request):
+        calls.append((request.url.path.rsplit("/", 1)[-1], dict(request.url.params)))
+        if request.url.path.endswith("/stations"):
+            return httpx.Response(200, json={"features": [
+                {"properties": {"SCODE": code, "LONG": 11, "LAT": 46}}
+                for code in ("123", "456")
+            ]})
+        if request.url.path.endswith("/sensors"):
+            return httpx.Response(200, json=[
+                {"TYPE": "LT"}, {"TYPE": "UNKNOWN"},
+            ])
+        assert request.url.params["station_code"] == "123"
+        assert request.url.params["sensor_code"] == "LT"
+        return httpx.Response(200, json=[
+            {"DATE": "2026-01-01T01:00:00CET", "VALUE": 2.5},
+        ])
+
+    async def run():
+        provider = OpenMeteoProvider(sleep_time=0)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider._client = client
+            assert await provider.get_station_codes() == ["123", "456"]
+            assert [path for path, _ in calls] == ["stations"]
+            for _ in range(2):
+                response = await provider.get_data(["123"], START, END, sensors=sensors)
+                assert response.data["sensor"].tolist() == ["tair_2m"]
+            assert [params["station_code"] for path, params in calls if path == "sensors"] == ["123"]
+            assert sum(path == "stations" for path, _ in calls) == 1
+            assert "Ignoring unsupported" not in caplog.text
+            # Explicit global discovery completes the partial cache.
+            assert set(await provider.get_station_info()) == {"123", "456"}
+            assert await provider.get_sensors() == {"tair_2m"}
+            assert [params["station_code"] for path, params in calls if path == "sensors"] == ["123", "456"]
+    asyncio.run(run())
+
+
+def test_concurrent_station_metadata_requests_share_cache():
+    calls = []
+
+    async def handler(request):
+        calls.append(request.url.path.rsplit("/", 1)[-1])
+        await asyncio.sleep(0)
+        if request.url.path.endswith("/stations"):
+            return httpx.Response(200, json={"features": [
+                {"properties": {"SCODE": "123", "LONG": 11, "LAT": 46}}
+            ]})
+        return httpx.Response(200, json=[{"TYPE": "LT"}])
+
+    async def run():
+        provider = OpenMeteoProvider()
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            provider._client = client
+            first, second = await asyncio.gather(
+                provider.get_station_info("123"), provider.get_station_info("123"),
+            )
+            assert first == second
+            with pytest.raises(KeyError, match="missing"):
+                await provider.get_station_info("missing")
+        assert calls == ["stations", "sensors"]
+    asyncio.run(run())

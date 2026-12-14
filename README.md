@@ -20,10 +20,17 @@ Empty results have the same columns and dtypes. Duplicate observations are
 preserved, including conflicting values. The dataframe index is not an
 observation identifier.
 
-Sensor names and measurement intervals remain provider-specific:
-OpenMeteoData uses its existing API identifiers (for example `LT` and `N`);
-Beratungsring uses descriptive names (for example `tair_2m` and
-`precipitation`). Values retain source units; the schema does not convert units
+Both providers use standardized sensor names (for example `tair_2m` and
+`precipitation`) in station metadata, requests, returned data, and issue records.
+OpenMeteoData translates these names to native API codes internally; callers must
+use `tair_2m` instead of `LT`, and `precipitation` instead of `N`. Unknown API
+sensor codes are excluded from station metadata with a debug log message.
+Data fetches load sensor metadata only for the selected stations and cache it.
+Explicit calls to `get_station_info()` without a station ID or `get_sensors()`
+load metadata for all stations. Supported sensors absent from a requested station
+produce a `no_data` issue; unrecognized sensor names are rejected.
+Measurement intervals remain provider-specific. Values retain source units;
+the schema does not convert units
 or resample observations. SBR temperature is in degrees Celsius, precipitation
 in millimetres, wind in metres per second, humidity and leaf wetness in percent,
 and irrigation/Mills-period start are numeric flags.

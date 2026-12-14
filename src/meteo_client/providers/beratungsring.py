@@ -5,22 +5,22 @@ import logging
 import re
 from datetime import tzinfo
 from html.parser import HTMLParser
-from itertools import product
 from importlib.resources import files
+from itertools import product
 from typing import ClassVar
 from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
-from pandera.errors import SchemaError, SchemaErrors, ParserError
+from pandera.errors import ParserError, SchemaError, SchemaErrors
 
 from ..models import (
     MeteoRequest,
     MeteoResponse,
     RequestIssue,
     StationInfo,
-    output_data_schema,
     empty_output_data,
+    output_data_schema,
 )
 from ..utils import split_dates
 from .base import MeteoProvider
