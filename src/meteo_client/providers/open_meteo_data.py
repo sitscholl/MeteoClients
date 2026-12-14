@@ -108,10 +108,11 @@ class OpenMeteoProvider(MeteoProvider):
     def name(cls):
         return "OpenMeteoData"
 
-    @property
-    def freq(self) -> str | None:
-        """No uniform frequency: precipitation is 5min, other sensors 10min."""
-        return None
+    def freq(self, sensor: str) -> str:
+        """Return the nominal measurement interval for a standardized sensor name."""
+        if sensor not in _OPEN_METEO_SENSOR_CODES:
+            raise ValueError(f"Unknown sensor {sensor}")
+        return "5min" if sensor == "precipitation" else "10min"
 
     @property
     def inclusive(self):

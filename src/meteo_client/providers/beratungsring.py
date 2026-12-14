@@ -30,6 +30,7 @@ from .types import ChunkResult
 logger = logging.getLogger(__name__)
 
 _RETURN_TIMEZONE = ZoneInfo('Europe/Rome')
+_REQUEST_FREQ = "5min"
 
 # ['datetime', 'create_time', 'tair_2m', 'tsoil_25cm', 'precipitation',
 #        'wind_speed', 'wind_gust', 'relative_humidity', 'irrigation',
@@ -133,9 +134,11 @@ class SBRProvider(MeteoProvider):
     def name(cls):
         return "Beratungsring"
 
-    @property
-    def freq(self) -> str | None:
-        return "5min"
+    def freq(self, sensor: str) -> str:
+        """Return the nominal measurement interval for a standardized sensor name."""
+        if sensor not in set(SBR_RENAME.values()) - {"datetime"}:
+            raise ValueError(f"Unknown sensor {sensor}")
+        return _REQUEST_FREQ
 
     @property
     def inclusive(self):
@@ -320,7 +323,7 @@ class SBRProvider(MeteoProvider):
         dates_split = split_dates(
             start,
             end, 
-            freq = self.freq, 
+            freq = _REQUEST_FREQ, 
             n_days = self.chunk_size_days,
             split_on_year = False
             )

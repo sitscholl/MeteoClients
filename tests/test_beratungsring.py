@@ -202,3 +202,18 @@ def test_missing_csrf_token_rejects_login_without_posting():
             with pytest.raises(ValueError, match="CSRF"):
                 await provider._authenticate()
     asyncio.run(run())
+
+
+def test_all_supported_sensors_have_five_minute_frequency():
+    provider = SBRProvider("user", "password")
+    sensors = asyncio.run(provider.get_sensors())
+    assert sensors
+    for sensor in sensors:
+        assert provider.freq(sensor) == "5min"
+
+
+@pytest.mark.parametrize("sensor", ["T2m", "Nied.", "unknown", "", "datetime"])
+def test_frequency_rejects_nonstandard_sensor_names(sensor):
+    provider = SBRProvider("user", "password")
+    with pytest.raises(ValueError, match="Unknown sensor"):
+        provider.freq(sensor)

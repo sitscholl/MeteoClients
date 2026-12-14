@@ -366,8 +366,28 @@ def test_unknown_station_metadata_raises_key_error():
         asyncio.run(provider.get_station_info("missing"))
 
 
-def test_provider_does_not_advertise_uniform_frequency():
-    assert OpenMeteoProvider().freq is None
+@pytest.mark.parametrize("sensor,expected", [
+    ("precipitation", "5min"),
+    ("tair_2m", "10min"),
+    ("relative_humidity", "10min"),
+    ("wind_speed", "10min"),
+    ("wind_direction", "10min"),
+    ("wind_gust", "10min"),
+    ("air_pressure", "10min"),
+    ("sun_duration", "10min"),
+    ("solar_radiation", "10min"),
+    ("snow_height", "10min"),
+    ("water_level", "10min"),
+    ("discharge", "10min"),
+])
+def test_sensor_frequency(sensor, expected):
+    assert OpenMeteoProvider().freq(sensor) == expected
+
+
+@pytest.mark.parametrize("sensor", ["N", "LT", "unknown", "", "datetime"])
+def test_frequency_rejects_nonstandard_sensor_names(sensor):
+    with pytest.raises(ValueError, match="Unknown sensor"):
+        OpenMeteoProvider().freq(sensor)
 
 
 def test_example_can_be_imported_without_fetching():

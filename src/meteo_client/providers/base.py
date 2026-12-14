@@ -21,10 +21,9 @@ class MeteoProvider(ABC):
     def name(cls):
         ...
 
-    @property
     @abstractmethod
-    def freq(self) -> str | None:
-        """Return the measurement frequency, or None when sensors have different frequencies"""
+    def freq(self, sensor: str) -> str:
+        """Return the nominal interval for a standardized sensor; reject unknown names."""
         ...
 
     @property
