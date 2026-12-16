@@ -202,7 +202,7 @@ class SBRProvider(MeteoProvider):
         if not form.found or not form.fields.get("csrf_token"):
             raise ValueError("SBR login form or CSRF token is missing")
         payload = form.fields | {
-            "username": self.username, "password": self.password, "remember": "1",
+            "username": self.username, "password": self.password, "remember": "0",
         }
         result = await self._client.post(
             self.login_url, data=payload,
